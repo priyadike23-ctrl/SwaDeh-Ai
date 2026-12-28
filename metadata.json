@@ -1,0 +1,6 @@
+{
+  "name": "SwaDeh AI",
+  "description": "Interactive 3D human anatomy explorer, safety-first symptom awareness, daily health tracker, medical report explainer, and doctor consultation prep platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

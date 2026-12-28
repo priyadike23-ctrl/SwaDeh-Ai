@@ -2,8 +2,10 @@ package com.example.core
 
 import com.example.data.DailyHealthLog
 import com.example.data.DoctorVisit
+import com.example.data.FamilyMember
 import com.example.data.HealthProfile
 import com.example.data.LearningProgress
+import com.example.data.MealLog
 import com.example.data.MedicalReport
 import com.example.data.Reminder
 import com.example.data.SymptomLog
@@ -50,6 +52,14 @@ interface SwaDehStore {
     fun observeDoctorVisits(uid: String): Flow<List<DoctorVisit>>
     suspend fun saveDoctorVisit(visit: DoctorVisit): Result<Unit>
 
+    fun observeFamilyMembers(uid: String): Flow<List<FamilyMember>>
+    suspend fun saveFamilyMember(member: FamilyMember): Result<Unit>
+    suspend fun deleteFamilyMember(id: String): Result<Unit>
+
+    fun observeMealLogs(uid: String): Flow<List<MealLog>>
+    suspend fun addMealLog(meal: MealLog): Result<Unit>
+    suspend fun deleteMealLog(id: String): Result<Unit>
+
     suspend fun loadDemonstrationData(): Result<Unit>
 
     suspend fun exportUserDataJson(
@@ -57,7 +67,9 @@ interface SwaDehStore {
         symptoms: List<SymptomLog>,
         dailyLogs: List<DailyHealthLog>,
         reports: List<MedicalReport>,
-        visits: List<DoctorVisit>
+        visits: List<DoctorVisit>,
+        familyMembers: List<FamilyMember> = emptyList(),
+        mealLogs: List<MealLog> = emptyList()
     ): String
 
     suspend fun deleteAllUserData(): Result<Unit>
@@ -68,7 +80,9 @@ internal fun buildSwaDehExportJson(
     symptoms: List<SymptomLog>,
     dailyLogs: List<DailyHealthLog>,
     reports: List<MedicalReport>,
-    visits: List<DoctorVisit>
+    visits: List<DoctorVisit>,
+    familyMembers: List<FamilyMember> = emptyList(),
+    mealLogs: List<MealLog> = emptyList()
 ): String {
     val root = JSONObject().apply {
         put("app", "SwaDeh AI")
@@ -136,6 +150,30 @@ internal fun buildSwaDehExportJson(
                 put("notesSummary", v.notesSummary)
             }
         }))
+        put("familyMembers", JSONArray(familyMembers.map { m ->
+            JSONObject().apply {
+                put("name", m.name)
+                put("relationship", m.relationship)
+                put("ageGroup", m.ageGroup)
+                put("dietPreference", m.dietPreference)
+                put("notes", m.notes)
+                put("consentConfirmed", m.consentConfirmed)
+            }
+        }))
+        put("mealLogs", JSONArray(mealLogs.map { meal ->
+            JSONObject().apply {
+                put("dateKey", meal.dateKey)
+                put("mealType", meal.mealType)
+                put("familyMemberName", meal.familyMemberName)
+                put("foodText", meal.foodText)
+                put("sourceType", meal.sourceType)
+                put("estimatedCalories", meal.estimatedCalories)
+                put("estimatedProteinG", meal.estimatedProteinG)
+                put("estimatedCarbsG", meal.estimatedCarbsG)
+                put("estimatedFiberG", meal.estimatedFiberG)
+                put("nutrientsSummary", meal.nutrientsSummary)
+            }
+        }))
     }
     return root.toString(2)
 }
@@ -174,6 +212,8 @@ class LocalPreviewRepository(
     private val _learning = MutableStateFlow<List<LearningProgress>>(emptyList())
     private val _reminders = MutableStateFlow<List<Reminder>>(emptyList())
     private val _visits = MutableStateFlow<List<DoctorVisit>>(emptyList())
+    private val _familyMembers = MutableStateFlow<List<FamilyMember>>(emptyList())
+    private val _mealLogs = MutableStateFlow<List<MealLog>>(emptyList())
 
     override fun observeProfile(uid: String): Flow<HealthProfile?> = _profile.asStateFlow()
 
@@ -314,6 +354,44 @@ class LocalPreviewRepository(
         return Result.success(Unit)
     }
 
+    override fun observeFamilyMembers(uid: String): Flow<List<FamilyMember>> = _familyMembers.asStateFlow()
+
+    override suspend fun saveFamilyMember(member: FamilyMember): Result<Unit> {
+        val id = member.id.ifBlank { "local_fam_${UUID.randomUUID()}" }
+        val saved = member.copy(
+            id = id,
+            name = member.name.trim().take(80),
+            createdAt = Timestamp.now(),
+            updatedAt = Timestamp.now()
+        )
+        _familyMembers.value = listOf(saved) + _familyMembers.value.filterNot { it.id == id }
+        return Result.success(Unit)
+    }
+
+    override suspend fun deleteFamilyMember(id: String): Result<Unit> {
+        _familyMembers.value = _familyMembers.value.filterNot { it.id == id }
+        return Result.success(Unit)
+    }
+
+    override fun observeMealLogs(uid: String): Flow<List<MealLog>> = _mealLogs.asStateFlow()
+
+    override suspend fun addMealLog(meal: MealLog): Result<Unit> {
+        val id = meal.id.ifBlank { "local_meal_${UUID.randomUUID()}" }
+        val saved = meal.copy(
+            id = id,
+            dateKey = meal.dateKey.ifBlank { todayKey() },
+            createdAt = Timestamp.now(),
+            updatedAt = Timestamp.now()
+        )
+        _mealLogs.value = listOf(saved) + _mealLogs.value.filterNot { it.id == id }
+        return Result.success(Unit)
+    }
+
+    override suspend fun deleteMealLog(id: String): Result<Unit> {
+        _mealLogs.value = _mealLogs.value.filterNot { it.id == id }
+        return Result.success(Unit)
+    }
+
     override suspend fun loadDemonstrationData(): Result<Unit> {
         addSymptom(
             SymptomLog(
@@ -406,8 +484,10 @@ class LocalPreviewRepository(
         symptoms: List<SymptomLog>,
         dailyLogs: List<DailyHealthLog>,
         reports: List<MedicalReport>,
-        visits: List<DoctorVisit>
-    ): String = buildSwaDehExportJson(profile, symptoms, dailyLogs, reports, visits)
+        visits: List<DoctorVisit>,
+        familyMembers: List<FamilyMember>,
+        mealLogs: List<MealLog>
+    ): String = buildSwaDehExportJson(profile, symptoms, dailyLogs, reports, visits, familyMembers, mealLogs)
 
     override suspend fun deleteAllUserData(): Result<Unit> {
         _symptoms.value = emptyList()
@@ -416,6 +496,8 @@ class LocalPreviewRepository(
         _learning.value = emptyList()
         _reminders.value = emptyList()
         _visits.value = emptyList()
+        _familyMembers.value = emptyList()
+        _mealLogs.value = emptyList()
         return Result.success(Unit)
     }
 }

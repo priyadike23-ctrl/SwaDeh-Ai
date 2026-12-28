@@ -25,9 +25,11 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.EditNote
+import androidx.compose.material.icons.rounded.FamilyRestroom
 import androidx.compose.material.icons.rounded.LocalHospital
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PictureAsPdf
+import androidx.compose.material.icons.rounded.Restaurant
 import androidx.compose.material.icons.rounded.School
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Timeline
@@ -158,6 +160,26 @@ fun MoreHubScreen(
                         subtitle = "Create a clean PDF summary for your doctor visit",
                         testTag = "more_doctor_report",
                         onClick = { onNavigateTo("doctor_report") }
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(horizontal = 16.dp))
+                    MoreMenuRow(
+                        icon = Icons.Rounded.Restaurant,
+                        iconTint = MaterialTheme.swadehColors.mint,
+                        iconBg = MaterialTheme.swadehColors.mintContainer,
+                        title = com.example.data.FamilyNutritionStrings.navNutrition.get(lang),
+                        subtitle = "Affordable Indian food guide • Text, voice or photo meal log",
+                        testTag = "more_nutrition",
+                        onClick = { onNavigateTo("nutrition") }
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(horizontal = 16.dp))
+                    MoreMenuRow(
+                        icon = Icons.Rounded.FamilyRestroom,
+                        iconTint = MaterialTheme.colorScheme.primary,
+                        iconBg = MaterialTheme.colorScheme.primaryContainer,
+                        title = com.example.data.FamilyNutritionStrings.navFamily.get(lang),
+                        subtitle = "Separate consent-gated profiles for kids, adults & elders",
+                        testTag = "more_family",
+                        onClick = { onNavigateTo("family") }
                     )
                 }
             }

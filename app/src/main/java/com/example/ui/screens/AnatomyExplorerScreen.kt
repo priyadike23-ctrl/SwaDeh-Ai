@@ -882,13 +882,18 @@ fun AnatomyExplorerScreen(
                                         SegmentedButton(
                                             selected = learningMode == LearningMode.EVERYDAY,
                                             onClick = { onToggleMode(LearningMode.EVERYDAY) },
-                                            shape = SegmentedButtonDefaults.itemShape(0, 2)
-                                        ) { Text(AppStrings.everydayMode.get(lang)) }
+                                            shape = SegmentedButtonDefaults.itemShape(0, 3)
+                                        ) { Text(AppStrings.everydayMode.get(lang), maxLines = 1) }
+                                        SegmentedButton(
+                                            selected = learningMode == LearningMode.FAMILY,
+                                            onClick = { onToggleMode(LearningMode.FAMILY) },
+                                            shape = SegmentedButtonDefaults.itemShape(1, 3)
+                                        ) { Text(AppStrings.familyMode.get(lang), maxLines = 1) }
                                         SegmentedButton(
                                             selected = learningMode == LearningMode.STUDENT,
                                             onClick = { onToggleMode(LearningMode.STUDENT) },
-                                            shape = SegmentedButtonDefaults.itemShape(1, 2)
-                                        ) { Text(AppStrings.studentMode.get(lang)) }
+                                            shape = SegmentedButtonDefaults.itemShape(2, 3)
+                                        ) { Text(AppStrings.studentMode.get(lang), maxLines = 1) }
                                     }
                                     InfoSection(AnatomyGuidanceCatalog.locatedTitle.get(lang), current.location.get(lang))
                                     InfoSection(AnatomyGuidanceCatalog.howItWorksTitle.get(lang), current.howItWorks.get(lang))

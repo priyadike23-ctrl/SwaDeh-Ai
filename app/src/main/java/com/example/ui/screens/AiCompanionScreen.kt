@@ -2,7 +2,9 @@ package com.example.ui.screens
 
 import android.app.Activity
 import android.content.Intent
+import android.graphics.Bitmap
 import android.speech.RecognizerIntent
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -15,6 +17,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -27,6 +30,7 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.PrivacyTip
+import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.AssistChip
@@ -49,17 +53,21 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.core.SafetyAssessment
+import com.example.data.AiGuideStrings
 import com.example.data.AnatomyCatalog
 import com.example.data.AppLanguage
-import com.example.data.AppStrings
 import com.example.data.AuthorizedHealthContextConfig
 import com.example.data.ChatMessage
+import com.example.data.ExplanationDepth
 import com.example.data.LearningMode
 import com.example.data.MedicalKnowledgeEntry
+import com.example.data.MedicineGuideUiState
+import com.example.data.MedicineStrings
 import com.example.ui.components.ClinicalCard
 import com.example.ui.components.DisclaimerBanner
 import com.example.ui.components.EmergencyAlertBanner
@@ -69,9 +77,10 @@ import com.example.ui.theme.swadehColors
 fun AiCompanionScreen(
     lang: AppLanguage,
     learningMode: LearningMode,
+    explanationDepth: ExplanationDepth = ExplanationDepth.BASIC,
     messages: List<ChatMessage>,
     isLoading: Boolean,
-    statusMessage: String = "Screening safety & retrieving verified sources…",
+    statusMessage: String = AiGuideStrings.loadingStatus.get(lang),
     emergencyAlert: SafetyAssessment?,
     isSpeaking: Boolean,
     aiContextConfig: AuthorizedHealthContextConfig = AuthorizedHealthContextConfig(),
@@ -83,17 +92,25 @@ fun AiCompanionScreen(
     onOpenOrgan3D: (String) -> Unit = {},
     onClearChat: () -> Unit = {},
     onLanguageChange: (AppLanguage) -> Unit,
-    onModeChange: (LearningMode) -> Unit,
+    onModeChange: (LearningMode) -> Unit = {},
+    onDepthChange: (ExplanationDepth) -> Unit = {},
     onSendMessage: (String) -> Unit,
+    onTransformMessage: (ChatMessage, ExplanationDepth, AppLanguage) -> Unit = { _, _, _ -> },
     onDismissEmergency: () -> Unit,
-    onSpeak: (String) -> Unit,
-    onStopSpeak: () -> Unit
+    onSpeak: (String, AppLanguage) -> Unit,
+    onStopSpeak: () -> Unit,
+    medicineState: MedicineGuideUiState = MedicineGuideUiState.Idle,
+    medicineScannedCode: String = "",
+    onIdentifyMedicine: (String, Bitmap?) -> Unit = { _, _ -> },
+    onClearMedicine: () -> Unit = {}
 ) {
+    val context = LocalContext.current
+    var activeTab by remember { mutableStateOf(0) } // 0 = Health Chat, 1 = Medicine & QR
     var input by remember { mutableStateOf("") }
     var showConsentSheet by remember { mutableStateOf(false) }
     var inspectedSource by remember { mutableStateOf<MedicalKnowledgeEntry?>(null) }
 
-    // Zero-permission system speech recognizer intent
+    // Zero-permission system speech recognizer intent configured for active language
     val voiceLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -106,67 +123,99 @@ fun AiCompanionScreen(
         }
     }
 
-    val starterPrompts = when (lang) {
-        AppLanguage.EN -> listOf(
-            "How does the heart pump blood?",
-            "Why can dehydration cause headaches?",
-            "What does HbA1c measure?",
-            "Questions to ask my doctor about fatigue",
-            "How do sleep and stress affect energy?"
-        )
-        AppLanguage.HI -> listOf(
-            "हृदय रक्त कैसे पंप करता है?",
-            "पानी की कमी से सिरदर्द क्यों हो सकता है?",
-            "HbA1c टेस्ट क्या बताता है?",
-            "थकान के बारे में डॉक्टर से क्या पूछें?"
-        )
-        AppLanguage.MR -> listOf(
-            "हृदय रक्त कसे पंप करते?",
-            "पाणी कमी प्यायल्याने डोकेदुखी का होऊ शकते?",
-            "HbA1c तपासणी म्हणजे काय?",
-            "थकव्याबद्दल डॉक्टरांना कोणते प्रश्न विचारावेत?"
-        )
-    }
+    val starterPrompts = remember(lang) { AiGuideStrings.starterPrompts(lang) }
 
     val selectedOrganName = remember(selectedOrganId, lang) {
         selectedOrganId?.let { AnatomyCatalog.findById(it).name.get(lang) }
     }
 
     Column(modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 10.dp)) {
-        // Header Controls: Language + Everyday/Student
-        Row(
+        // Header Controls: Language (EN / HI / MR) + Explanation Depth (Basic default / Detailed / Learning)
+        Column(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            SingleChoiceSegmentedButtonRow(modifier = Modifier.weight(1.15f)) {
+            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                 AppLanguage.entries.forEachIndexed { idx, l ->
                     SegmentedButton(
                         selected = lang == l,
                         onClick = { onLanguageChange(l) },
-                        shape = SegmentedButtonDefaults.itemShape(idx, AppLanguage.entries.size)
+                        shape = SegmentedButtonDefaults.itemShape(idx, AppLanguage.entries.size),
+                        modifier = Modifier.testTag("ai_lang_${l.code.lowercase()}")
                     ) {
-                        Text(l.code, maxLines = 1)
+                        Text(l.nativeLabel, maxLines = 1)
                     }
                 }
             }
-            SingleChoiceSegmentedButtonRow(modifier = Modifier.weight(1.25f)) {
+            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                 SegmentedButton(
-                    selected = learningMode == LearningMode.EVERYDAY,
-                    onClick = { onModeChange(LearningMode.EVERYDAY) },
-                    shape = SegmentedButtonDefaults.itemShape(0, 2)
-                ) { Text(AppStrings.everydayMode.get(lang), maxLines = 1) }
+                    selected = explanationDepth == ExplanationDepth.BASIC,
+                    onClick = { onDepthChange(ExplanationDepth.BASIC) },
+                    shape = SegmentedButtonDefaults.itemShape(0, 3),
+                    modifier = Modifier.testTag("ai_depth_basic")
+                ) { Text(AiGuideStrings.depthBasic.get(lang), maxLines = 1) }
                 SegmentedButton(
-                    selected = learningMode == LearningMode.STUDENT,
-                    onClick = { onModeChange(LearningMode.STUDENT) },
-                    shape = SegmentedButtonDefaults.itemShape(1, 2)
-                ) { Text(AppStrings.studentMode.get(lang), maxLines = 1) }
+                    selected = explanationDepth == ExplanationDepth.DETAILED,
+                    onClick = { onDepthChange(ExplanationDepth.DETAILED) },
+                    shape = SegmentedButtonDefaults.itemShape(1, 3),
+                    modifier = Modifier.testTag("ai_depth_detailed")
+                ) { Text(AiGuideStrings.depthDetailed.get(lang), maxLines = 1) }
+                SegmentedButton(
+                    selected = explanationDepth == ExplanationDepth.LEARNING,
+                    onClick = { onDepthChange(ExplanationDepth.LEARNING) },
+                    shape = SegmentedButtonDefaults.itemShape(2, 3),
+                    modifier = Modifier.testTag("ai_depth_learning")
+                ) { Text(AiGuideStrings.depthLearning.get(lang), maxLines = 1) }
             }
         }
 
         Spacer(Modifier.height(8.dp))
 
-        // Safety-First Status & Authorized Context Bar
+        // Primary mode switcher: Health Chat | Medicine & QR
+        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+            SegmentedButton(
+                selected = activeTab == 0,
+                onClick = { activeTab = 0 },
+                shape = SegmentedButtonDefaults.itemShape(0, 2),
+                icon = {
+                    Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                },
+                modifier = Modifier.testTag("ai_tab_chat")
+            ) {
+                Text(MedicineStrings.tabChat.get(lang), maxLines = 1)
+            }
+            SegmentedButton(
+                selected = activeTab == 1,
+                onClick = { activeTab = 1 },
+                shape = SegmentedButtonDefaults.itemShape(1, 2),
+                icon = {
+                    Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(16.dp))
+                },
+                modifier = Modifier.testTag("ai_tab_medicine")
+            ) {
+                Text(MedicineStrings.tabMedicine.get(lang), maxLines = 1)
+            }
+        }
+
+        Spacer(Modifier.height(8.dp))
+
+        if (activeTab == 1) {
+            MedicineGuidePanel(
+                lang = lang,
+                state = medicineState,
+                scannedCode = medicineScannedCode,
+                isSpeaking = isSpeaking,
+                onIdentifyMedicine = onIdentifyMedicine,
+                onClearMedicine = onClearMedicine,
+                onOpenOrgan3D = onOpenOrgan3D,
+                onSpeak = { onSpeak(it, lang) },
+                onStopSpeak = onStopSpeak,
+                modifier = Modifier.weight(1f).fillMaxWidth()
+            )
+            return@Column
+        }
+
+        // Safety-First Status & Authorized Logs Bar
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -189,7 +238,7 @@ fun AiCompanionScreen(
                         modifier = Modifier.size(15.dp)
                     )
                     Text(
-                        text = "Safety Screen Active",
+                        text = AiGuideStrings.safetyActive.get(lang),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.swadehColors.onMintContainer,
                         fontWeight = FontWeight.SemiBold
@@ -204,7 +253,7 @@ fun AiCompanionScreen(
                     onClick = { showConsentSheet = true },
                     shape = RoundedCornerShape(999.dp),
                     color = MaterialTheme.colorScheme.primaryContainer,
-                    modifier = Modifier.testTag("ai_context_consent_button")
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("ai_context_consent_button")
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
@@ -213,12 +262,12 @@ fun AiCompanionScreen(
                     ) {
                         Icon(
                             Icons.Rounded.PrivacyTip,
-                            contentDescription = "Authorize personal health context",
+                            contentDescription = AiGuideStrings.healthContextTitle.get(lang),
                             tint = MaterialTheme.colorScheme.onPrimaryContainer,
                             modifier = Modifier.size(15.dp)
                         )
                         Text(
-                            text = "Context (${aiContextConfig.activeCount})",
+                            text = "${AiGuideStrings.contextLabel.get(lang)} (${aiContextConfig.activeCount})",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onPrimaryContainer,
                             fontWeight = FontWeight.SemiBold
@@ -232,7 +281,7 @@ fun AiCompanionScreen(
                     ) {
                         Icon(
                             Icons.Rounded.DeleteOutline,
-                            contentDescription = "Clear conversation",
+                            contentDescription = AiGuideStrings.clearChatDesc.get(lang),
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.size(20.dp)
                         )
@@ -273,14 +322,14 @@ fun AiCompanionScreen(
                                     tint = MaterialTheme.colorScheme.primary
                                 )
                                 Text(
-                                    "SwaDeh Safety-First Health Guide",
+                                    AiGuideStrings.welcomeTitle.get(lang),
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.Bold
                                 )
                             }
                             Text(
-                                "Every question passes deterministic emergency screening first, retrieves traceable public-health guidance (WHO, ICMR, MedlinePlus, NHS, NIN), and separates confirmed facts from possible explanations. You control which health logs are shared via Context.",
-                                style = MaterialTheme.typography.bodySmall,
+                                AiGuideStrings.welcomeBody.get(lang),
+                                style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                             Row(
@@ -288,10 +337,9 @@ fun AiCompanionScreen(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 listOf(
-                                    "No Diagnosis",
-                                    "No Prescriptions",
-                                    "Traceable Sources",
-                                    "Consent-Gated Logs"
+                                    AiGuideStrings.pillSimpleFirst.get(lang),
+                                    AiGuideStrings.pillNoDiagnosis.get(lang),
+                                    AiGuideStrings.pillSafeSources.get(lang)
                                 ).forEach { pill ->
                                     Surface(
                                         shape = RoundedCornerShape(999.dp),
@@ -299,7 +347,7 @@ fun AiCompanionScreen(
                                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
                                     ) {
                                         Row(
-                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                                         ) {
@@ -307,7 +355,7 @@ fun AiCompanionScreen(
                                                 Icons.Rounded.VerifiedUser,
                                                 contentDescription = null,
                                                 tint = MaterialTheme.swadehColors.mint,
-                                                modifier = Modifier.size(12.dp)
+                                                modifier = Modifier.size(13.dp)
                                             )
                                             Text(pill, style = MaterialTheme.typography.labelSmall)
                                         }
@@ -322,6 +370,14 @@ fun AiCompanionScreen(
                         modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        AssistChip(
+                            onClick = { activeTab = 1 },
+                            leadingIcon = {
+                                Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(16.dp))
+                            },
+                            label = { Text(MedicineStrings.shortcutChip.get(lang)) },
+                            modifier = Modifier.testTag("ai_medicine_shortcut_chip")
+                        )
                         starterPrompts.forEach { q ->
                             AssistChip(onClick = { onSendMessage(q) }, label = { Text(q) })
                         }
@@ -367,7 +423,7 @@ fun AiCompanionScreen(
                             )
                             if (msg.sources.isNotEmpty()) {
                                 Text(
-                                    text = "Helplines: ${msg.sources.joinToString(" • ")}",
+                                    text = "${AiGuideStrings.helplinesPrefix.get(lang)}: ${msg.sources.joinToString(" • ")}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onErrorContainer
                                 )
@@ -379,10 +435,13 @@ fun AiCompanionScreen(
                         msg = msg,
                         lang = lang,
                         isSpeaking = isSpeaking,
+                        isBusy = isLoading,
                         onSpeak = onSpeak,
                         onStopSpeak = onStopSpeak,
                         onOpenOrgan3D = onOpenOrgan3D,
-                        onSelectSource = { inspectedSource = it }
+                        onSelectSource = { inspectedSource = it },
+                        onSendFollowUp = { if (!isLoading) onSendMessage(it) },
+                        onTransformMessage = onTransformMessage
                     )
                 }
             }
@@ -415,7 +474,7 @@ fun AiCompanionScreen(
         DisclaimerBanner(lang)
         Spacer(Modifier.height(8.dp))
 
-        // Input bar with Voice Dictation & Send
+        // Input bar with Language-Aware Voice Dictation & Send
         Surface(
             shape = RoundedCornerShape(999.dp),
             color = MaterialTheme.colorScheme.surface,
@@ -433,21 +492,22 @@ fun AiCompanionScreen(
                             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang.localeTag)
-                                putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak your health question")
+                                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, lang.localeTag)
+                                putExtra(RecognizerIntent.EXTRA_PROMPT, AiGuideStrings.voicePrompt.get(lang))
                             }
                             voiceLauncher.launch(intent)
                         } catch (_: Exception) {
-                            // Device has no speech recognizer service installed
+                            Toast.makeText(context, AiGuideStrings.voiceUnavailable.get(lang), Toast.LENGTH_SHORT).show()
                         }
                     },
                     modifier = Modifier.testTag("chat_voice_button")
                 ) {
-                    Icon(Icons.Rounded.Mic, contentDescription = "Voice input", tint = MaterialTheme.colorScheme.primary)
+                    Icon(Icons.Rounded.Mic, contentDescription = AiGuideStrings.voicePrompt.get(lang), tint = MaterialTheme.colorScheme.primary)
                 }
                 TextField(
                     value = input,
                     onValueChange = { input = it },
-                    placeholder = { Text("Ask or tap the mic to speak…") },
+                    placeholder = { Text(AiGuideStrings.inputPlaceholder.get(lang)) },
                     singleLine = true,
                     colors = TextFieldDefaults.colors(
                         focusedContainerColor = Color.Transparent,
@@ -469,7 +529,7 @@ fun AiCompanionScreen(
                 ) {
                     Icon(
                         Icons.AutoMirrored.Rounded.Send,
-                        contentDescription = "Send question",
+                        contentDescription = AiGuideStrings.inputPlaceholder.get(lang),
                         tint = if (!isLoading && input.isNotBlank()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
@@ -479,6 +539,7 @@ fun AiCompanionScreen(
 
     if (showConsentSheet) {
         HealthContextConsentSheet(
+            lang = lang,
             config = aiContextConfig,
             symptomsCount = symptomsCount,
             dailyLogsCount = dailyLogsCount,
@@ -492,6 +553,7 @@ fun AiCompanionScreen(
     inspectedSource?.let { src ->
         SourceDetailBottomSheet(
             entry = src,
+            lang = lang,
             onDismiss = { inspectedSource = null }
         )
     }

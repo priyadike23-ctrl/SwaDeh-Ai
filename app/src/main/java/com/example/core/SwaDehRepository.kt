@@ -5,8 +5,10 @@ import android.util.Log
 import com.example.R
 import com.example.data.DailyHealthLog
 import com.example.data.DoctorVisit
+import com.example.data.FamilyMember
 import com.example.data.HealthProfile
 import com.example.data.LearningProgress
+import com.example.data.MealLog
 import com.example.data.MedicalReport
 import com.example.data.Reminder
 import com.example.data.SymptomLog
@@ -495,6 +497,137 @@ class SwaDehRepository(private val db: FirebaseFirestore) : SwaDehStore {
         }
     }
 
+    // --- Family Member Profiles (consent-gated) ---
+    override fun observeFamilyMembers(uid: String): Flow<List<FamilyMember>> = observeList(
+        uid = uid,
+        path = "users/$uid/family_members",
+        query = userDoc(uid).collection("family_members").orderBy("createdAt", Query.Direction.DESCENDING),
+        clazz = FamilyMember::class.java
+    )
+
+    override suspend fun saveFamilyMember(member: FamilyMember): Result<Unit> {
+        var path = "users/unknown/family_members"
+        return try {
+            val uid = requireUserId()
+            require(member.consentConfirmed) { "Consent confirmation is required before saving a family profile." }
+            val safeName = member.name.trim().ifBlank { "Family Member" }.take(80)
+            if (member.id.isNotBlank()) {
+                val ref = userDoc(uid).collection("family_members").document(member.id)
+                path = ref.path
+                ref.update(
+                    mapOf(
+                        "name" to safeName,
+                        "relationship" to member.relationship.ifBlank { "Other" }.take(40),
+                        "ageGroup" to member.ageGroup.ifBlank { "Adult (18-59)" }.take(40),
+                        "dietPreference" to member.dietPreference.ifBlank { "Vegetarian" }.take(40),
+                        "notes" to member.notes.trim().take(600),
+                        "consentConfirmed" to true,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            } else {
+                val ref = userDoc(uid).collection("family_members").document()
+                path = ref.path
+                ref.set(
+                    mapOf(
+                        "name" to safeName,
+                        "relationship" to member.relationship.ifBlank { "Other" }.take(40),
+                        "ageGroup" to member.ageGroup.ifBlank { "Adult (18-59)" }.take(40),
+                        "dietPreference" to member.dietPreference.ifBlank { "Vegetarian" }.take(40),
+                        "notes" to member.notes.trim().take(600),
+                        "consentConfirmed" to true,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    override suspend fun deleteFamilyMember(id: String): Result<Unit> {
+        var path = "users/unknown/family_members/$id"
+        return try {
+            val uid = requireUserId()
+            path = "users/$uid/family_members/$id"
+            userDoc(uid).collection("family_members").document(id).delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, path)
+            Result.failure(e)
+        }
+    }
+
+    // --- Daily Meal Logs ---
+    override fun observeMealLogs(uid: String): Flow<List<MealLog>> = observeList(
+        uid = uid,
+        path = "users/$uid/meal_logs",
+        query = userDoc(uid).collection("meal_logs").orderBy("createdAt", Query.Direction.DESCENDING),
+        clazz = MealLog::class.java
+    )
+
+    override suspend fun addMealLog(meal: MealLog): Result<Unit> {
+        var path = "users/unknown/meal_logs"
+        return try {
+            val uid = requireUserId()
+            val ref = userDoc(uid).collection("meal_logs").document()
+            path = ref.path
+            val safeDate = meal.dateKey.ifBlank { todayDateKey() }.take(10)
+            val safeSource = when (meal.sourceType.uppercase()) {
+                "VOICE" -> "VOICE"
+                "PHOTO" -> "PHOTO"
+                else -> "TEXT"
+            }
+            ref.set(
+                mapOf(
+                    "dateKey" to safeDate,
+                    "mealType" to meal.mealType.ifBlank { "Lunch" }.take(32),
+                    "familyMemberId" to meal.familyMemberId.take(128),
+                    "familyMemberName" to meal.familyMemberName.ifBlank { "Self" }.take(80),
+                    "foodText" to meal.foodText.trim().ifBlank { "Home meal" }.take(1000),
+                    "sourceType" to safeSource,
+                    "estimatedProteinG" to meal.estimatedProteinG.coerceIn(0L, 500L),
+                    "estimatedCarbsG" to meal.estimatedCarbsG.coerceIn(0L, 1500L),
+                    "estimatedFiberG" to meal.estimatedFiberG.coerceIn(0L, 300L),
+                    "estimatedCalories" to meal.estimatedCalories.coerceIn(0L, 8000L),
+                    "nutrientsSummary" to meal.nutrientsSummary.take(1000),
+                    "aiExplanation" to meal.aiExplanation.take(4000),
+                    "affordableSuggestions" to meal.affordableSuggestions.take(2000),
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, path)
+            Result.failure(e)
+        }
+    }
+
+    override suspend fun deleteMealLog(id: String): Result<Unit> {
+        var path = "users/unknown/meal_logs/$id"
+        return try {
+            val uid = requireUserId()
+            path = "users/$uid/meal_logs/$id"
+            userDoc(uid).collection("meal_logs").document(id).delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, path)
+            Result.failure(e)
+        }
+    }
+
     // --- Explicitly Labeled Synthetic Demonstration Data Loader ---
     override suspend fun loadDemonstrationData(): Result<Unit> {
         return try {
@@ -597,13 +730,19 @@ class SwaDehRepository(private val db: FirebaseFirestore) : SwaDehStore {
         symptoms: List<SymptomLog>,
         dailyLogs: List<DailyHealthLog>,
         reports: List<MedicalReport>,
-        visits: List<DoctorVisit>
-    ): String = buildSwaDehExportJson(profile, symptoms, dailyLogs, reports, visits)
+        visits: List<DoctorVisit>,
+        familyMembers: List<FamilyMember>,
+        mealLogs: List<MealLog>
+    ): String = buildSwaDehExportJson(profile, symptoms, dailyLogs, reports, visits, familyMembers, mealLogs)
 
     override suspend fun deleteAllUserData(): Result<Unit> {
         return try {
             val uid = requireUserId()
-            val collections = listOf("symptom_logs", "daily_health_logs", "medical_reports", "learning_progress", "reminders", "doctor_visits")
+            val collections = listOf(
+                "symptom_logs", "daily_health_logs", "medical_reports",
+                "learning_progress", "reminders", "doctor_visits",
+                "family_members", "meal_logs"
+            )
             for (col in collections) {
                 val snap = userDoc(uid).collection(col).get().await()
                 for (doc in snap.documents) {

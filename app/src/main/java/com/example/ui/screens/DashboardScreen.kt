@@ -27,10 +27,12 @@ import androidx.compose.material.icons.rounded.AddTask
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.EditNote
+import androidx.compose.material.icons.rounded.FamilyRestroom
 import androidx.compose.material.icons.rounded.LocalHospital
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PictureAsPdf
+import androidx.compose.material.icons.rounded.Restaurant
 import androidx.compose.material.icons.rounded.School
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Button
@@ -151,7 +153,7 @@ fun DashboardScreen(
                         color = MaterialTheme.colorScheme.onBackground
                     )
                     Text(
-                        text = "What would you like to check or learn today?",
+                        text = com.example.data.FamilyNutritionStrings.corePrinciple.get(lang),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -378,6 +380,28 @@ fun DashboardScreen(
                         containerColor = MaterialTheme.swadehColors.warningContainer,
                         onClick = { onNavigateTo("doctor_report") },
                         testTag = "qa_doctor_report",
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                    QuickActionTile(
+                        title = AppStrings.navNutrition.get(lang),
+                        subtitle = "Dal, chana, meal log",
+                        icon = Icons.Rounded.Restaurant,
+                        tint = MaterialTheme.swadehColors.mint,
+                        containerColor = MaterialTheme.swadehColors.mintContainer,
+                        onClick = { onNavigateTo("nutrition") },
+                        testTag = "qa_nutrition",
+                        modifier = Modifier.weight(1f)
+                    )
+                    QuickActionTile(
+                        title = AppStrings.navFamily.get(lang),
+                        subtitle = "Kids, adults & elders",
+                        icon = Icons.Rounded.FamilyRestroom,
+                        tint = MaterialTheme.colorScheme.primary,
+                        containerColor = MaterialTheme.colorScheme.primaryContainer,
+                        onClick = { onNavigateTo("family") },
+                        testTag = "qa_family",
                         modifier = Modifier.weight(1f)
                     )
                 }

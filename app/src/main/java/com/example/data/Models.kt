@@ -19,11 +19,16 @@ enum class AppLanguage(val code: String, val label: String, val nativeLabel: Str
 
 enum class LearningMode(val code: String) {
     EVERYDAY("EVERYDAY"),
+    FAMILY("FAMILY"),
     STUDENT("STUDENT");
 
     companion object {
-        fun fromCode(raw: String?): LearningMode =
-            entries.firstOrNull { it.code.equals(raw, ignoreCase = true) } ?: EVERYDAY
+        fun fromCode(raw: String?): LearningMode = when (raw?.trim()?.uppercase()) {
+            "BASIC", "EVERYDAY" -> EVERYDAY
+            "FAMILY" -> FAMILY
+            "DETAILED", "STUDENT" -> STUDENT
+            else -> EVERYDAY
+        }
     }
 }
 
@@ -169,6 +174,23 @@ sealed interface AiResponseState {
     data class Error(val message: String) : AiResponseState
 }
 
+enum class ExplanationDepth(val code: String) {
+    BASIC("BASIC"),
+    DETAILED("DETAILED"),
+    LEARNING("LEARNING");
+
+    fun nextDeeper(): ExplanationDepth = when (this) {
+        BASIC -> DETAILED
+        DETAILED -> LEARNING
+        LEARNING -> LEARNING
+    }
+}
+
+data class SimpleTermExplanation(
+    val term: String,
+    val meaning: String
+)
+
 data class SourcedClaim(
     val statement: String,
     val sourceId: String,
@@ -193,32 +215,57 @@ data class StructuredAiResponse(
     val doctorQuestions: List<String> = emptyList(),
     val uncertaintyNote: String = "",
     val citationIds: List<String> = emptyList(),
+    val whenToSeeDoctor: String = "",
+    val learnMoreText: String = "",
+    val glossaryTerms: List<SimpleTermExplanation> = emptyList(),
+    val followUpSuggestions: List<String> = emptyList(),
     val safetyBannerNote: String = "Educational information only — consult a qualified doctor for medical advice."
 ) {
-    fun toPlainReadableText(): String = buildString {
+    fun toPlainReadableText(lang: AppLanguage = AppLanguage.EN): String = buildString {
         appendLine(plainSummary)
-        if (confirmedFacts.isNotEmpty()) {
-            appendLine("\nConfirmed Medical Facts:")
-            confirmedFacts.forEach { appendLine("• ${it.statement} [${it.sourceId}]") }
-        }
         if (possibleExplanations.isNotEmpty()) {
-            appendLine("\nPossible Explanations (not a diagnosis):")
-            possibleExplanations.forEach { appendLine("• ${it.title}: ${it.explanation}") }
+            val h = when (lang) {
+                AppLanguage.EN -> "Possible explanations:"
+                AppLanguage.HI -> "संभावित कारण:"
+                AppLanguage.MR -> "शक्य कारणे:"
+            }
+            appendLine("\n$h")
+            possibleExplanations.forEach { exp ->
+                val line = if (exp.title.isNotBlank() && exp.explanation.isNotBlank() && exp.title != "Possible factor") {
+                    "${exp.title}: ${exp.explanation}"
+                } else {
+                    exp.explanation.ifBlank { exp.title }
+                }
+                appendLine("• $line")
+            }
         }
         if (selfCareSteps.isNotEmpty()) {
-            appendLine("\nGeneral Supportive Care:")
+            val h = when (lang) {
+                AppLanguage.EN -> "What you can do:"
+                AppLanguage.HI -> "आप क्या कर सकते हैं:"
+                AppLanguage.MR -> "तुम्ही काय करू शकता:"
+            }
+            appendLine("\n$h")
             selfCareSteps.forEach { appendLine("• $it") }
         }
-        if (warningSigns.isNotEmpty()) {
-            appendLine("\nWarning Signs:")
+        if (whenToSeeDoctor.isNotBlank() || warningSigns.isNotEmpty()) {
+            val h = when (lang) {
+                AppLanguage.EN -> "When to consult a doctor:"
+                AppLanguage.HI -> "डॉक्टर से कब मिलें:"
+                AppLanguage.MR -> "डॉक्टरांचा सल्ला कधी घ्यावा:"
+            }
+            appendLine("\n$h")
+            if (whenToSeeDoctor.isNotBlank()) appendLine(whenToSeeDoctor)
             warningSigns.forEach { appendLine("• $it") }
         }
-        if (doctorQuestions.isNotEmpty()) {
-            appendLine("\nQuestions for Your Doctor:")
-            doctorQuestions.forEach { appendLine("• $it") }
-        }
-        if (uncertaintyNote.isNotBlank()) {
-            appendLine("\nEvidence Note: $uncertaintyNote")
+        if (confirmedFacts.isNotEmpty()) {
+            val h = when (lang) {
+                AppLanguage.EN -> "What we know:"
+                AppLanguage.HI -> "हमें क्या पता है:"
+                AppLanguage.MR -> "आपल्याला काय माहिती आहे:"
+            }
+            appendLine("\n$h")
+            confirmedFacts.forEach { appendLine("• ${it.statement}") }
         }
         append("\n$safetyBannerNote")
     }.trim()
@@ -261,5 +308,8 @@ data class ChatMessage(
     val contextUsedBadges: List<String> = emptyList(),
     val safetySanitized: Boolean = false,
     val isError: Boolean = false,
-    val modelUsed: String = ""
+    val modelUsed: String = "",
+    val originalQuestion: String = "",
+    val languageCode: String = "EN",
+    val explanationDepth: ExplanationDepth = ExplanationDepth.BASIC
 )

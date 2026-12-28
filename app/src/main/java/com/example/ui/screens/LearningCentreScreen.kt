@@ -132,8 +132,8 @@ fun LearningCentreScreen(
 
                     Text("Function", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
                     Text(
-                        if (learningMode == LearningMode.EVERYDAY) activeOrgan.everydayFunction.get(lang)
-                        else activeOrgan.studentFunction.get(lang),
+                        if (learningMode == LearningMode.STUDENT) activeOrgan.studentFunction.get(lang)
+                        else activeOrgan.everydayFunction.get(lang),
                         style = MaterialTheme.typography.bodyMedium
                     )
 

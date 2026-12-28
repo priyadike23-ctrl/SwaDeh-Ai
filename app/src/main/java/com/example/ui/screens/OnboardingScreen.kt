@@ -217,21 +217,28 @@ fun OnboardingScreen(
                         2 -> Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             Text("Choose Your Experience", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
                             Text(
-                                "You can switch between Everyday Citizen and Student modes anytime inside Settings or the AI Guide.",
+                                com.example.data.FamilyNutritionStrings.corePrinciple.get(selectedLang),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                             ModeOptionCard(
                                 selected = selectedMode == LearningMode.EVERYDAY,
-                                title = "Everyday Citizen Mode",
-                                description = "Simple, reassuring, jargon-free explanations made for everyday families and quick understanding.",
+                                title = com.example.data.FamilyNutritionStrings.modeBasicTitle.get(selectedLang),
+                                description = com.example.data.FamilyNutritionStrings.modeBasicDesc.get(selectedLang),
                                 testTag = "onboarding_mode_everyday",
                                 onClick = { selectedMode = LearningMode.EVERYDAY }
                             )
                             ModeOptionCard(
+                                selected = selectedMode == LearningMode.FAMILY,
+                                title = com.example.data.FamilyNutritionStrings.modeFamilyTitle.get(selectedLang),
+                                description = com.example.data.FamilyNutritionStrings.modeFamilyDesc.get(selectedLang),
+                                testTag = "onboarding_mode_family",
+                                onClick = { selectedMode = LearningMode.FAMILY }
+                            )
+                            ModeOptionCard(
                                 selected = selectedMode == LearningMode.STUDENT,
-                                title = "Student / Detailed Learning Mode",
-                                description = "Accurate anatomical terms, physiological mechanisms, and structured study bullets for deeper learning.",
+                                title = com.example.data.FamilyNutritionStrings.modeDetailedTitle.get(selectedLang),
+                                description = com.example.data.FamilyNutritionStrings.modeDetailedDesc.get(selectedLang),
                                 testTag = "onboarding_mode_student",
                                 onClick = { selectedMode = LearningMode.STUDENT }
                             )

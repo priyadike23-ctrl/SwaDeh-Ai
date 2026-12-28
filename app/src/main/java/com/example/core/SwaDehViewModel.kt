@@ -7,6 +7,7 @@ import android.speech.tts.UtteranceProgressListener
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.AiGuideStrings
 import com.example.data.AiResponseState
 import com.example.data.AnatomyCatalog
 import com.example.data.AnatomyLayer
@@ -15,13 +16,21 @@ import com.example.data.AuthorizedHealthContextConfig
 import com.example.data.ChatMessage
 import com.example.data.DailyHealthLog
 import com.example.data.DoctorVisit
+import com.example.data.ExplanationDepth
+import com.example.data.FamilyMember
 import com.example.data.HealthProfile
 import com.example.data.LearningMode
+import com.example.data.MealAnalysisInfo
+import com.example.data.MealAnalysisUiState
+import com.example.data.MealLog
 import com.example.data.MedicalKnowledgeBase
 import com.example.data.LearningProgress
 import com.example.data.MedicalReport
+import com.example.data.MedicineGuideUiState
+import com.example.data.MedicineStrings
 import com.example.data.Reminder
 import com.example.data.SymptomLog
+import com.example.data.cleanReadableHealthText
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
@@ -43,14 +52,17 @@ class SwaDehViewModel(
     private val displayName: String,
     private val repository: SwaDehStore,
     private val aiService: GeminiAiService = GeminiAiService(),
+    initialLanguage: AppLanguage = AppLanguage.EN,
     initialDarkTheme: Boolean = false,
     initialReducedMotion: Boolean = false,
+    private val onLanguagePersisted: (AppLanguage) -> Unit = {},
     private val onDarkThemePersisted: (Boolean) -> Unit = {},
     private val onReducedMotionPersisted: (Boolean) -> Unit = {}
 ) : ViewModel() {
 
     private var tts: TextToSpeech? = null
     private var ttsReady = false
+    private var syncedInitialLanguage = false
 
     val todayKey: String = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
 
@@ -61,12 +73,18 @@ class SwaDehViewModel(
     fun clearToast() { _toastMessage.value = null }
     fun showToast(msg: String) { _toastMessage.value = msg }
 
-    // --- Language & Learning Mode (synced to Firestore profile) ---
-    private val _language = MutableStateFlow(AppLanguage.EN)
+    // --- Language, Learning Mode & AI Explanation Depth ---
+    private val _language = MutableStateFlow(initialLanguage)
     val language: StateFlow<AppLanguage> = _language.asStateFlow()
 
     private val _learningMode = MutableStateFlow(LearningMode.EVERYDAY)
     val learningMode: StateFlow<LearningMode> = _learningMode.asStateFlow()
+
+    private val _explanationDepth = MutableStateFlow(ExplanationDepth.BASIC)
+    val explanationDepth: StateFlow<ExplanationDepth> = _explanationDepth.asStateFlow()
+    fun setExplanationDepth(depth: ExplanationDepth) {
+        _explanationDepth.value = depth
+    }
 
     // --- Dark Theme & Accessibility Reduced Motion (persisted per UID) ---
     private val _darkTheme = MutableStateFlow(initialDarkTheme)
@@ -134,7 +152,17 @@ class SwaDehViewModel(
     val profile: StateFlow<HealthProfile?> = repository.observeProfile(uid)
         .map { p ->
             if (p != null) {
-                _language.value = AppLanguage.fromCode(p.language)
+                if (!syncedInitialLanguage) {
+                    syncedInitialLanguage = true
+                    if (initialLanguage != AppLanguage.EN && p.language.equals("EN", ignoreCase = true)) {
+                        // Keep the locally persisted HI/MR choice on first load
+                        onLanguagePersisted(initialLanguage)
+                    } else if (initialLanguage == AppLanguage.EN && !p.language.equals("EN", ignoreCase = true)) {
+                        val cloudLang = AppLanguage.fromCode(p.language)
+                        _language.value = cloudLang
+                        onLanguagePersisted(cloudLang)
+                    }
+                }
                 _learningMode.value = LearningMode.fromCode(p.learningMode)
                 _isInitialLoading.value = false
             }
@@ -154,6 +182,8 @@ class SwaDehViewModel(
     val learningProgress: StateFlow<List<LearningProgress>> = safeListStream(repository.observeLearningProgress(uid), "Failed to load learning progress")
     val reminders: StateFlow<List<Reminder>> = safeListStream(repository.observeReminders(uid), "Failed to load reminders")
     val doctorVisits: StateFlow<List<DoctorVisit>> = safeListStream(repository.observeDoctorVisits(uid), "Failed to load doctor reports")
+    val familyMembers: StateFlow<List<FamilyMember>> = safeListStream(repository.observeFamilyMembers(uid), "Failed to load family profiles")
+    val mealLogs: StateFlow<List<MealLog>> = safeListStream(repository.observeMealLogs(uid), "Failed to load meal logs")
 
     // --- Safety & AI States ---
     private val _symptomAiState = MutableStateFlow<AiResponseState>(AiResponseState.Idle)
@@ -171,8 +201,20 @@ class SwaDehViewModel(
     private val _chatLoading = MutableStateFlow(false)
     val chatLoading: StateFlow<Boolean> = _chatLoading.asStateFlow()
 
-    private val _chatStatusMessage = MutableStateFlow("Screening safety & retrieving verified sources…")
+    private val _chatStatusMessage = MutableStateFlow(AiGuideStrings.loadingStatus.get(initialLanguage))
     val chatStatusMessage: StateFlow<String> = _chatStatusMessage.asStateFlow()
+
+    private val _medicineState = MutableStateFlow<MedicineGuideUiState>(MedicineGuideUiState.Idle)
+    val medicineState: StateFlow<MedicineGuideUiState> = _medicineState.asStateFlow()
+
+    private val _medicineScannedCode = MutableStateFlow("")
+    val medicineScannedCode: StateFlow<String> = _medicineScannedCode.asStateFlow()
+
+    private val _selectedFamilyMemberId = MutableStateFlow("")
+    val selectedFamilyMemberId: StateFlow<String> = _selectedFamilyMemberId.asStateFlow()
+
+    private val _mealAnalysisState = MutableStateFlow<MealAnalysisUiState>(MealAnalysisUiState.Idle)
+    val mealAnalysisState: StateFlow<MealAnalysisUiState> = _mealAnalysisState.asStateFlow()
 
     private val _chatEmergency = MutableStateFlow<SafetyAssessment?>(null)
     val chatEmergency: StateFlow<SafetyAssessment?> = _chatEmergency.asStateFlow()
@@ -231,8 +273,23 @@ class SwaDehViewModel(
         })
     }
 
-    fun speak(context: Context, text: String) {
-        val clean = text.replace("**", "").replace("#", "").take(2500)
+    private fun applyTtsLanguage(engine: TextToSpeech, lang: AppLanguage): Boolean {
+        val exact = Locale.forLanguageTag(lang.localeTag)
+        var status = engine.setLanguage(exact)
+        if (status == TextToSpeech.LANG_MISSING_DATA || status == TextToSpeech.LANG_NOT_SUPPORTED) {
+            val base = Locale.forLanguageTag(lang.code.lowercase(Locale.ROOT))
+            status = engine.setLanguage(base)
+        }
+        engine.setSpeechRate(0.95f)
+        engine.setPitch(1.0f)
+        return status != TextToSpeech.LANG_MISSING_DATA && status != TextToSpeech.LANG_NOT_SUPPORTED
+    }
+
+    fun speak(context: Context, text: String, speakLang: AppLanguage = _language.value) {
+        val clean = cleanReadableHealthText(text)
+            .replace("•", ". ")
+            .replace("#", "")
+            .take(2800)
         if (clean.isBlank()) return
         if (tts == null) {
             tts = TextToSpeech(context.applicationContext) { status ->
@@ -240,18 +297,24 @@ class SwaDehViewModel(
                     ttsReady = true
                     tts?.let { engine ->
                         attachTtsListener(engine)
-                        engine.language = Locale.forLanguageTag(_language.value.localeTag)
+                        val langSupported = applyTtsLanguage(engine, speakLang)
+                        if (!langSupported) {
+                            _toastMessage.value = AiGuideStrings.ttsUnavailable.get(speakLang)
+                        }
                         val res = engine.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "swadeh_tts")
                         _isSpeaking.value = res == TextToSpeech.SUCCESS
                     }
                 } else {
                     _isSpeaking.value = false
-                    _toastMessage.value = "Read-aloud voice is unavailable on this device."
+                    _toastMessage.value = AiGuideStrings.ttsUnavailable.get(speakLang)
                 }
             }
         } else if (ttsReady) {
             tts?.let { engine ->
-                engine.language = Locale.forLanguageTag(_language.value.localeTag)
+                val langSupported = applyTtsLanguage(engine, speakLang)
+                if (!langSupported) {
+                    _toastMessage.value = AiGuideStrings.ttsUnavailable.get(speakLang)
+                }
                 val res = engine.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "swadeh_tts")
                 _isSpeaking.value = res == TextToSpeech.SUCCESS
             }
@@ -272,10 +335,16 @@ class SwaDehViewModel(
     // --- Preferences ---
     fun setLanguage(lang: AppLanguage) {
         _language.value = lang
+        onLanguagePersisted(lang)
+        _chatStatusMessage.value = AiGuideStrings.loadingStatus.get(lang)
         viewModelScope.launch {
             val res = repository.updateProfile(mapOf("language" to lang.code))
             if (res.isFailure) {
-                _toastMessage.value = "Could not sync language preference."
+                _toastMessage.value = when (lang) {
+                    AppLanguage.EN -> "Language saved on this device."
+                    AppLanguage.HI -> "भाषा इस फ़ोन पर सहेजी गई है।"
+                    AppLanguage.MR -> "भाषा या फोनवर जतन केली आहे."
+                }
             }
         }
     }
@@ -335,10 +404,12 @@ class SwaDehViewModel(
         triggers: String,
         observations: String
     ) {
+        val currentLang = _language.value
         val safety = SafetyEngine.assess(
             text = "$category $description $discomfortType $observations",
             severity = severity,
-            category = category
+            category = category,
+            lang = currentLang
         )
         _symptomSafety.value = safety
 
@@ -362,9 +433,17 @@ class SwaDehViewModel(
                 )
             )
             _toastMessage.value = if (saveRes.isSuccess) {
-                "Symptom logged securely."
+                when (currentLang) {
+                    AppLanguage.EN -> "Symptom logged securely."
+                    AppLanguage.HI -> "लक्षण सुरक्षित रूप से दर्ज हो गया।"
+                    AppLanguage.MR -> "लक्षण सुरक्षितपणे नोंदवले गेले."
+                }
             } else {
-                "Could not save symptom record."
+                when (currentLang) {
+                    AppLanguage.EN -> "Could not save symptom record."
+                    AppLanguage.HI -> "लक्षण सहेजा नहीं जा सका।"
+                    AppLanguage.MR -> "लक्षण जतन करता आले नाही."
+                }
             }
         }
 
@@ -379,7 +458,7 @@ class SwaDehViewModel(
             _symptomAiState.value = AiResponseState.Loading
             try {
                 val fullText = aiService.analyzeSymptomStructured(
-                    organName = organ.name.en,
+                    organName = organ.name.get(currentLang),
                     category = category,
                     description = description,
                     discomfortType = discomfortType,
@@ -389,22 +468,23 @@ class SwaDehViewModel(
                     severity = severity,
                     triggers = triggers,
                     observations = observations,
-                    lang = _language.value,
+                    lang = currentLang,
                     mode = _learningMode.value,
-                    onChunk = { _symptomAiState.value = AiResponseState.Streaming(it) }
+                    onChunk = { _symptomAiState.value = AiResponseState.Streaming(cleanReadableHealthText(it)) }
                 )
-                if (fullText.isNotBlank()) {
-                    _symptomAiState.value = AiResponseState.Success(fullText)
+                val clean = cleanReadableHealthText(fullText)
+                if (clean.isNotBlank()) {
+                    _symptomAiState.value = AiResponseState.Success(clean)
                 } else {
-                    _symptomAiState.value = AiResponseState.Error("The AI guide returned an empty response.")
+                    _symptomAiState.value = AiResponseState.Error(AiGuideStrings.symSummaryError.get(currentLang))
                 }
             } catch (e: TimeoutCancellationException) {
-                _symptomAiState.value = AiResponseState.Error("AI response timed out. Please retry.")
+                _symptomAiState.value = AiResponseState.Error(AiGuideStrings.symSummaryError.get(currentLang))
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e("SwaDehVM", "Symptom AI failed", e)
-                _symptomAiState.value = AiResponseState.Error(e.localizedMessage ?: "AI explanation unavailable.")
+                _symptomAiState.value = AiResponseState.Error(AiGuideStrings.symSummaryError.get(currentLang))
             }
         }
     }
@@ -544,13 +624,27 @@ class SwaDehViewModel(
     // --- Conversational AI Health Guide (Safety-First Pipeline) ---
     fun dismissChatEmergency() { _chatEmergency.value = null }
 
-    fun sendChatMessage(question: String) {
+    fun sendChatMessage(
+        question: String,
+        overrideDepth: ExplanationDepth? = null,
+        overrideLang: AppLanguage? = null
+    ) {
         val trimmed = question.trim()
         if (trimmed.isEmpty()) return
 
+        val targetLang = overrideLang ?: _language.value
+        val targetDepth = overrideDepth ?: _explanationDepth.value
+
         // Stage 1: Deterministic emergency & crisis safety screen BEFORE any AI call
-        val safety = SafetyEngine.assess(trimmed)
-        val userMsg = ChatMessage(UUID.randomUUID().toString(), isUser = true, text = trimmed)
+        val safety = SafetyEngine.assess(trimmed, lang = targetLang)
+        val userMsg = ChatMessage(
+            id = UUID.randomUUID().toString(),
+            isUser = true,
+            text = trimmed,
+            originalQuestion = trimmed,
+            languageCode = targetLang.code,
+            explanationDepth = targetDepth
+        )
         _chatMessages.value = _chatMessages.value + userMsg
 
         if (safety.isEmergency) {
@@ -563,13 +657,59 @@ class SwaDehViewModel(
                 emergencyFlag = true,
                 sources = safety.recommendedHelplines,
                 retrievedSources = listOfNotNull(emergencySource),
-                safetyAssessment = safety
+                safetyAssessment = safety,
+                originalQuestion = trimmed,
+                languageCode = targetLang.code,
+                explanationDepth = targetDepth
             )
             _chatMessages.value = _chatMessages.value + emergencyMsg
             return
         }
 
-        // Stage 2: Build context strictly from user-authorized personal health observations
+        generateAndEmitReply(
+            replyId = UUID.randomUUID().toString(),
+            question = trimmed,
+            safety = safety,
+            targetLang = targetLang,
+            targetDepth = targetDepth,
+            replaceExisting = false
+        )
+    }
+
+    /**
+     * Re-generates an existing AI response in place when the user taps
+     * "Explain More", "Explain Simply", or "Translate".
+     */
+    fun transformMessage(
+        msg: ChatMessage,
+        newDepth: ExplanationDepth,
+        newLang: AppLanguage
+    ) {
+        val question = msg.originalQuestion.ifBlank {
+            val idx = _chatMessages.value.indexOfFirst { it.id == msg.id }
+            if (idx > 0) _chatMessages.value[idx - 1].text else ""
+        }.trim()
+        if (question.isBlank() || _chatLoading.value) return
+
+        val safety = msg.safetyAssessment ?: SafetyEngine.assess(question, lang = newLang)
+        generateAndEmitReply(
+            replyId = msg.id,
+            question = question,
+            safety = safety,
+            targetLang = newLang,
+            targetDepth = newDepth,
+            replaceExisting = true
+        )
+    }
+
+    private fun generateAndEmitReply(
+        replyId: String,
+        question: String,
+        safety: SafetyAssessment,
+        targetLang: AppLanguage,
+        targetDepth: ExplanationDepth,
+        replaceExisting: Boolean
+    ) {
         val contextSnapshot = HealthContextBuilder.build(
             config = _aiContextConfig.value,
             profile = profile.value,
@@ -579,9 +719,8 @@ class SwaDehViewModel(
             selectedOrganId = _selectedOrganId.value
         )
 
-        // Stage 3: Retrieve traceable verified public-health knowledge entries
         val retrieved = MedicalKnowledgeBase.retrieve(
-            query = trimmed,
+            query = question,
             selectedOrganId = if (_aiContextConfig.value.include3dOrganFocus) _selectedOrganId.value else null,
             symptomCategories = contextSnapshot.symptomCategories,
             labMarkers = contextSnapshot.labMarkers,
@@ -589,73 +728,314 @@ class SwaDehViewModel(
         )
         val allowedSourceIds = retrieved.map { it.id.uppercase() }.toSet()
 
-        val replyId = UUID.randomUUID().toString()
         _chatLoading.value = true
-        _chatStatusMessage.value = "Retrieving verified medical guidance…"
+        _chatStatusMessage.value = AiGuideStrings.loadingStatus.get(targetLang)
+
+        fun commitMessage(newMsg: ChatMessage) {
+            _chatMessages.value = if (replaceExisting && _chatMessages.value.any { it.id == replyId }) {
+                _chatMessages.value.map { if (it.id == replyId) newMsg else it }
+            } else {
+                _chatMessages.value + newMsg
+            }
+        }
 
         viewModelScope.launch {
             try {
-                // Stage 4: Structured Firebase AI Logic generation (strict JSON schema + failover)
                 val genResult = aiService.generateStructuredEducationalResponse(
-                    question = trimmed,
+                    question = question,
                     retrievedKnowledge = retrieved,
                     authorizedContextBlock = contextSnapshot.promptBlock,
-                    lang = _language.value,
+                    lang = targetLang,
                     mode = _learningMode.value,
-                    onStatus = { status -> _chatStatusMessage.value = status }
+                    depth = targetDepth,
+                    onStatus = { _chatStatusMessage.value = AiGuideStrings.loadingStatus.get(targetLang) }
                 )
 
-                // Stage 5: Deterministic post-generation citation & anti-diagnosis validation
-                _chatStatusMessage.value = "Verifying citations & safety rules…"
                 val validated = SafetyEngine.validateAndSanitizeResponse(
                     raw = genResult.response,
-                    allowedSourceIds = allowedSourceIds
+                    allowedSourceIds = allowedSourceIds,
+                    lang = targetLang
                 )
                 val usedSources = validated.sanitized.citationIds
                     .mapNotNull { MedicalKnowledgeBase.findById(it) }
                     .ifEmpty { retrieved }
 
-                // Stage 6: Emit grounded, transparent educational card
-                _chatMessages.value = _chatMessages.value + ChatMessage(
-                    id = replyId,
-                    isUser = false,
-                    text = validated.sanitized.toPlainReadableText(),
-                    emergencyFlag = false,
-                    sources = usedSources.map { "${it.organization}: ${it.referenceLabel}" },
-                    structured = validated.sanitized,
-                    retrievedSources = usedSources,
-                    safetyAssessment = safety,
-                    contextUsedBadges = contextSnapshot.summaryBadges,
-                    safetySanitized = validated.hadBlockedClaims,
-                    modelUsed = genResult.modelUsed
+                commitMessage(
+                    ChatMessage(
+                        id = replyId,
+                        isUser = false,
+                        text = validated.sanitized.toPlainReadableText(targetLang),
+                        emergencyFlag = false,
+                        sources = usedSources.map { "${it.organization}: ${it.referenceLabel}" },
+                        structured = validated.sanitized,
+                        retrievedSources = usedSources,
+                        safetyAssessment = safety,
+                        contextUsedBadges = contextSnapshot.summaryBadges,
+                        safetySanitized = validated.hadBlockedClaims,
+                        modelUsed = genResult.modelUsed,
+                        originalQuestion = question,
+                        languageCode = targetLang.code,
+                        explanationDepth = targetDepth
+                    )
                 )
             } catch (e: TimeoutCancellationException) {
                 Log.e("SwaDehVM", "Structured chat timed out", e)
-                _chatMessages.value = _chatMessages.value + ChatMessage(
-                    id = replyId,
-                    isUser = false,
-                    text = "AI response timed out. Below are the verified public-health reference summaries retrieved for your question.",
-                    retrievedSources = retrieved,
-                    safetyAssessment = safety,
-                    contextUsedBadges = contextSnapshot.summaryBadges,
-                    isError = true
+                commitMessage(
+                    ChatMessage(
+                        id = replyId,
+                        isUser = false,
+                        text = AiGuideStrings.fallbackErrorNote.get(targetLang),
+                        retrievedSources = retrieved,
+                        safetyAssessment = safety,
+                        contextUsedBadges = contextSnapshot.summaryBadges,
+                        isError = true,
+                        originalQuestion = question,
+                        languageCode = targetLang.code,
+                        explanationDepth = targetDepth
+                    )
                 )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e("SwaDehVM", "Structured chat failed", e)
-                _chatMessages.value = _chatMessages.value + ChatMessage(
-                    id = replyId,
-                    isUser = false,
-                    text = "AI service unavailable (${e.localizedMessage ?: "connection error"}). Below are the verified public-health reference summaries retrieved for your question.",
-                    retrievedSources = retrieved,
-                    safetyAssessment = safety,
-                    contextUsedBadges = contextSnapshot.summaryBadges,
-                    isError = true
+                commitMessage(
+                    ChatMessage(
+                        id = replyId,
+                        isUser = false,
+                        text = AiGuideStrings.fallbackErrorNote.get(targetLang),
+                        retrievedSources = retrieved,
+                        safetyAssessment = safety,
+                        contextUsedBadges = contextSnapshot.summaryBadges,
+                        isError = true,
+                        originalQuestion = question,
+                        languageCode = targetLang.code,
+                        explanationDepth = targetDepth
+                    )
                 )
             } finally {
                 _chatLoading.value = false
             }
+        }
+    }
+
+    // --- Medicine Identifier & QR/Barcode Scanner ---
+    fun clearMedicineGuide() {
+        _medicineState.value = MedicineGuideUiState.Idle
+        _medicineScannedCode.value = ""
+    }
+
+    fun identifyMedicine(queryText: String, bitmap: Bitmap?) {
+        val cleanQuery = queryText.trim()
+        if (cleanQuery.isBlank() && bitmap == null) {
+            _medicineState.value = MedicineGuideUiState.Error(MedicineStrings.emptyError.get(_language.value))
+            return
+        }
+        viewModelScope.launch {
+            _medicineState.value = MedicineGuideUiState.Loading(MedicineStrings.scanningStatus.get(_language.value))
+            try {
+                // Step 1: Deterministic offline QR / barcode scan on the attached image (if any)
+                val decoded = if (bitmap != null) {
+                    MedicineBarcodeHelper.decodeBarcodeOrQr(bitmap)
+                } else null
+                _medicineScannedCode.value = decoded.orEmpty()
+
+                val statusText = when (_language.value) {
+                    AppLanguage.EN -> if (!decoded.isNullOrBlank()) "QR/barcode found — explaining medicine…" else "Identifying medicine & gathering safety guide…"
+                    AppLanguage.HI -> if (!decoded.isNullOrBlank()) "QR/बारकोड मिला — दवा की जानकारी तैयार हो रही है…" else "दवा पहचान और सुरक्षा जानकारी तैयार हो रही है…"
+                    AppLanguage.MR -> if (!decoded.isNullOrBlank()) "QR/बारकोड सापडला — औषधाची माहिती तयार होत आहे…" else "औषध ओळख आणि सुरक्षितता माहिती तयार होत आहे…"
+                }
+                _medicineState.value = MedicineGuideUiState.Loading(statusText)
+
+                // Step 2: Multimodal Gemini structured identification & explanation (no hardcoded mock data!)
+                val (info, modelUsed) = aiService.identifyMedicineStructured(
+                    queryText = cleanQuery,
+                    scannedCode = decoded,
+                    bitmap = bitmap,
+                    lang = _language.value,
+                    mode = _learningMode.value
+                )
+                _medicineState.value = MedicineGuideUiState.Success(info = info, modelUsed = modelUsed)
+            } catch (e: TimeoutCancellationException) {
+                Log.e("SwaDehVM", "Medicine identification timed out", e)
+                _medicineState.value = MedicineGuideUiState.Error(
+                    when (_language.value) {
+                        AppLanguage.EN -> "Request timed out. Please try again with a clearer photo or typed name."
+                        AppLanguage.HI -> "समय समाप्त हो गया। कृपया स्पष्ट फ़ोटो या नाम के साथ पुनः प्रयास करें।"
+                        AppLanguage.MR -> "वेळ संपली. कृपया स्पष्ट फोटो किंवा नावासह पुन्हा प्रयत्न करा."
+                    }
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("SwaDehVM", "Medicine identification failed", e)
+                _medicineState.value = MedicineGuideUiState.Error(
+                    e.localizedMessage ?: "Unable to analyze this medicine right now. Please try again."
+                )
+            }
+        }
+    }
+
+    // --- Family Member Profiles ---
+    fun selectFamilyMember(memberId: String) {
+        _selectedFamilyMemberId.value = memberId
+    }
+
+    fun saveFamilyMember(
+        id: String,
+        name: String,
+        relationship: String,
+        ageGroup: String,
+        dietPreference: String,
+        notes: String,
+        consentConfirmed: Boolean
+    ) {
+        if (name.isBlank()) {
+            _toastMessage.value = "Please enter a name for the family member."
+            return
+        }
+        if (!consentConfirmed) {
+            _toastMessage.value = "Please confirm consent before saving this profile."
+            return
+        }
+        viewModelScope.launch {
+            val res = repository.saveFamilyMember(
+                FamilyMember(
+                    id = id,
+                    name = name.trim(),
+                    relationship = relationship,
+                    ageGroup = ageGroup,
+                    dietPreference = dietPreference,
+                    notes = notes.trim(),
+                    consentConfirmed = true
+                )
+            )
+            _toastMessage.value = if (res.isSuccess) {
+                if (id.isBlank()) "Family profile added." else "Family profile updated."
+            } else {
+                "Could not save family profile."
+            }
+        }
+    }
+
+    fun deleteFamilyMember(id: String) {
+        viewModelScope.launch {
+            val res = repository.deleteFamilyMember(id)
+            if (res.isSuccess && _selectedFamilyMemberId.value == id) {
+                _selectedFamilyMemberId.value = ""
+            }
+            _toastMessage.value = if (res.isSuccess) "Family profile removed." else "Could not remove family profile."
+        }
+    }
+
+    // --- Affordable Food & Meal Analysis ---
+    fun clearMealAnalysis() {
+        _mealAnalysisState.value = MealAnalysisUiState.Idle
+    }
+
+    fun analyzeMeal(
+        foodText: String,
+        mealType: String,
+        bitmap: Bitmap?
+    ) {
+        val cleanText = foodText.trim()
+        if (cleanText.isBlank() && bitmap == null) {
+            _mealAnalysisState.value = MealAnalysisUiState.Error(
+                when (_language.value) {
+                    AppLanguage.EN -> "Please type, speak, or attach a photo of your meal first."
+                    AppLanguage.HI -> "कृपया पहले भोजन का नाम लिखें, बोलें या फ़ोटो जोड़ें।"
+                    AppLanguage.MR -> "कृपया आधी जेवणाचे नाव लिहा, बोला किंवा फोटो जोडा."
+                }
+            )
+            return
+        }
+        val activeMember = familyMembers.value.firstOrNull { it.id == _selectedFamilyMemberId.value }
+        val ageGroup = activeMember?.ageGroup ?: profile.value?.ageGroup ?: "Adult (18-59)"
+        val dietPref = activeMember?.dietPreference ?: "Vegetarian"
+
+        viewModelScope.launch {
+            _mealAnalysisState.value = MealAnalysisUiState.Loading(
+                when (_language.value) {
+                    AppLanguage.EN -> "Understanding your meal in simple words…"
+                    AppLanguage.HI -> "आपके भोजन की सरल जानकारी तैयार हो रही है…"
+                    AppLanguage.MR -> "तुमच्या जेवणाची सोपी माहिती तयार होत आहे…"
+                }
+            )
+            try {
+                val (info, modelUsed) = aiService.analyzeMealStructured(
+                    foodText = cleanText,
+                    mealType = mealType,
+                    ageGroup = ageGroup,
+                    dietPreference = dietPref,
+                    bitmap = bitmap,
+                    lang = _language.value,
+                    mode = _learningMode.value
+                )
+                _mealAnalysisState.value = MealAnalysisUiState.Success(info = info, modelUsed = modelUsed)
+            } catch (e: TimeoutCancellationException) {
+                Log.e("SwaDehVM", "Meal analysis timed out", e)
+                _mealAnalysisState.value = MealAnalysisUiState.Error(
+                    when (_language.value) {
+                        AppLanguage.EN -> "Request timed out. Please try again with a shorter note or clearer photo."
+                        AppLanguage.HI -> "समय समाप्त हो गया। कृपया फिर से प्रयास करें।"
+                        AppLanguage.MR -> "वेळ संपली. कृपया पुन्हा प्रयत्न करा."
+                    }
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("SwaDehVM", "Meal analysis failed", e)
+                _mealAnalysisState.value = MealAnalysisUiState.Error(
+                    e.localizedMessage ?: "Unable to analyze meal right now."
+                )
+            }
+        }
+    }
+
+    fun saveMealLog(
+        mealType: String,
+        foodText: String,
+        sourceType: String,
+        analysis: MealAnalysisInfo?
+    ) {
+        val activeMember = familyMembers.value.firstOrNull { it.id == _selectedFamilyMemberId.value }
+        val memberId = activeMember?.id.orEmpty()
+        val memberName = activeMember?.name ?: profile.value?.displayName?.ifBlank { "Self" } ?: "Self"
+        val finalFoodText = foodText.trim().ifBlank { analysis?.foodSummary ?: "Home meal" }
+
+        viewModelScope.launch {
+            val res = repository.addMealLog(
+                MealLog(
+                    dateKey = todayKey,
+                    mealType = mealType,
+                    familyMemberId = memberId,
+                    familyMemberName = memberName,
+                    foodText = finalFoodText,
+                    sourceType = sourceType,
+                    estimatedProteinG = (analysis?.estimatedProteinG ?: 0).toLong(),
+                    estimatedCarbsG = (analysis?.estimatedCarbsG ?: 0).toLong(),
+                    estimatedFiberG = (analysis?.estimatedFiberG ?: 0).toLong(),
+                    estimatedCalories = (analysis?.estimatedCalories ?: 0).toLong(),
+                    nutrientsSummary = analysis?.nutrientsContained?.joinToString(", ").orEmpty(),
+                    aiExplanation = analysis?.foodSummary.orEmpty(),
+                    affordableSuggestions = analysis?.affordableVarietySuggestions?.joinToString(" • ").orEmpty()
+                )
+            )
+            _toastMessage.value = if (res.isSuccess) {
+                when (_language.value) {
+                    AppLanguage.EN -> "Meal saved to your family log."
+                    AppLanguage.HI -> "भोजन रिकॉर्ड सहेज लिया गया।"
+                    AppLanguage.MR -> "जेवणाची नोंद जतन झाली."
+                }
+            } else {
+                "Could not save meal log."
+            }
+        }
+    }
+
+    fun deleteMealLog(id: String) {
+        viewModelScope.launch {
+            val res = repository.deleteMealLog(id)
+            _toastMessage.value = if (res.isSuccess) "Meal entry removed." else "Could not remove meal."
         }
     }
 
@@ -729,7 +1109,9 @@ class SwaDehViewModel(
         symptoms = symptoms.value,
         dailyLogs = dailyLogs.value,
         reports = reports.value,
-        visits = doctorVisits.value
+        visits = doctorVisits.value,
+        familyMembers = familyMembers.value,
+        mealLogs = mealLogs.value
     )
 
     fun deleteAllData(onComplete: () -> Unit) {

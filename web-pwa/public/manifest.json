@@ -1,0 +1,48 @@
+{
+  "name": "SwaDeh AI — Family Health Guide",
+  "short_name": "SwaDeh AI",
+  "description": "Interactive 3D anatomy explorer, safety-first symptom awareness, simple-first AI health guide in EN/HI/MR, affordable Indian nutrition, daily tracker, and doctor report builder.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
+  "orientation": "portrait",
+  "background_color": "#F4F8FD",
+  "theme_color": "#175CD3",
+  "lang": "en-IN",
+  "categories": ["health", "medical", "education", "lifestyle"],
+  "icons": [
+    {
+      "src": "/icons/app-icon.jpg",
+      "sizes": "512x512",
+      "type": "image/jpeg",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/app-icon.jpg",
+      "sizes": "192x192",
+      "type": "image/jpeg",
+      "purpose": "any maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Explore My Body",
+      "short_name": "My Body",
+      "url": "/?screen=anatomy",
+      "icons": [{ "src": "/icons/app-icon.jpg", "sizes": "192x192" }]
+    },
+    {
+      "name": "AI Health Guide",
+      "short_name": "AI Guide",
+      "url": "/?screen=ai_companion",
+      "icons": [{ "src": "/icons/app-icon.jpg", "sizes": "192x192" }]
+    },
+    {
+      "name": "Check Symptom",
+      "short_name": "Symptoms",
+      "url": "/?screen=symptoms",
+      "icons": [{ "src": "/icons/app-icon.jpg", "sizes": "192x192" }]
+    }
+  ]
+}

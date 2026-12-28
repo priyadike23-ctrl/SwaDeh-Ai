@@ -12,12 +12,15 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -70,10 +73,12 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.core.SafetyAssessment
+import com.example.data.AiGuideStrings
 import com.example.data.AiResponseState
 import com.example.data.AnatomyCatalog
 import com.example.data.AppLanguage
 import com.example.data.AppStrings
+import com.example.data.cleanReadableHealthText
 import com.example.ui.components.ClinicalCard
 import com.example.ui.components.DisclaimerBanner
 import com.example.ui.components.EmergencyAlertBanner
@@ -94,14 +99,7 @@ private fun categoryIcon(cat: String): ImageVector = when (cat) {
     else -> Icons.Rounded.MoreHoriz
 }
 
-private fun shortCategoryLabel(cat: String): String = when (cat) {
-    "Breathing discomfort" -> "Breathing"
-    "Digestive discomfort" -> "Digestive"
-    "Skin-related observations" -> "Skin"
-    "Other symptoms" -> "Other"
-    else -> cat
-}
-
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SymptomScreen(
     lang: AppLanguage,
@@ -111,6 +109,7 @@ fun SymptomScreen(
     safetyAssessment: SafetyAssessment?,
     isSpeaking: Boolean,
     onSelectOrganIn3D: (String) -> Unit,
+    onAskAiGuide: (String) -> Unit = {},
     onSubmit: (
         organId: String,
         category: String,
@@ -127,21 +126,28 @@ fun SymptomScreen(
     onStopSpeak: () -> Unit,
     onReset: () -> Unit
 ) {
-    var step by remember { mutableIntStateOf(0) } // 0 = What & Where, 1 = Details, 2 = Safety & Guidance
+    var step by remember { mutableIntStateOf(0) } // 0 = What & Where, 1 = 4 Quick Questions, 2 = Safe Summary
     var showExtraFields by remember { mutableStateOf(false) }
+
+    val startOptions = remember(lang) { AiGuideStrings.startOptions(lang) }
+    val freqOptions = remember(lang) { AiGuideStrings.frequencyOptions(lang) }
+    val trendOptions = remember(lang) { AiGuideStrings.trendOptions(lang) }
 
     var selectedOrganId by remember(initialOrganId) { mutableStateOf(initialOrganId ?: "brain") }
     var category by remember { mutableStateOf(AppStrings.symptomCategories.first()) }
-    var description by remember { mutableStateOf("") }
-    var discomfortType by remember { mutableStateOf("Dull ache") }
-    var startedDate by remember { mutableStateOf(todayKey) }
-    var durationText by remember { mutableStateOf("A few hours") }
-    var frequency by remember { mutableStateOf("First time") }
+    var startChoiceIdx by remember { mutableIntStateOf(0) }
+    var freqChoiceIdx by remember { mutableIntStateOf(0) }
+    var trendChoiceIdx by remember { mutableIntStateOf(1) }
     var severityFloat by remember { mutableFloatStateOf(4f) }
+    var description by remember { mutableStateOf("") }
     var triggers by remember { mutableStateOf("") }
     var observations by remember { mutableStateOf("") }
 
     val selectedOrgan = AnatomyCatalog.findById(selectedOrganId)
+    val categoryLabel = AiGuideStrings.symptomCategoryLabel(category, lang)
+    val chosenStart = startOptions.getOrElse(startChoiceIdx) { startOptions.first() }
+    val chosenFreq = freqOptions.getOrElse(freqChoiceIdx) { freqOptions.first() }
+    val chosenTrend = trendOptions.getOrElse(trendChoiceIdx) { trendOptions.first() }
     val reducedMotion = LocalReducedMotion.current
 
     val stepContent: @Composable (Int) -> Unit = { current ->
@@ -154,22 +160,26 @@ fun SymptomScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(
                         text = when (current) {
-                            0 -> "How are you feeling?"
-                            1 -> "Add a few quick details"
-                            else -> "Your safety & guidance"
+                            0 -> AiGuideStrings.symStep0Title.get(lang)
+                            1 -> AiGuideStrings.symStep1Title.get(lang)
+                            else -> AiGuideStrings.symStep2Title.get(lang)
                         },
                         style = MaterialTheme.typography.headlineMedium
                     )
                     StepProgressIndicator(
                         currentStep = current,
                         totalSteps = 3,
-                        stepLabels = listOf("Choose symptom", "Intensity & notes", "Guidance")
+                        stepLabels = listOf(
+                            AiGuideStrings.symTab0.get(lang),
+                            AiGuideStrings.symTab1.get(lang),
+                            AiGuideStrings.symTab2.get(lang)
+                        )
                     )
                 }
             }
 
             when (current) {
-                // STEP 1: Alma-inspired 2×4 Icon Category Grid + Body Region
+                // STEP 1: Simple 2x4 icon grid + Body area picker
                 0 -> {
                     item {
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -180,6 +190,7 @@ fun SymptomScreen(
                                 ) {
                                     pair.forEach { cat ->
                                         val selected = category == cat
+                                        val label = AiGuideStrings.symptomCategoryLabel(cat, lang)
                                         Surface(
                                             shape = RoundedCornerShape(20.dp),
                                             color = if (selected) MaterialTheme.colorScheme.primaryContainer
@@ -192,7 +203,7 @@ fun SymptomScreen(
                                             modifier = Modifier
                                                 .weight(1f)
                                                 .clickable { category = cat }
-                                                .testTag("sym_cat_${shortCategoryLabel(cat).lowercase()}")
+                                                .testTag("sym_cat_${cat.lowercase().replace(' ', '_')}")
                                         ) {
                                             Column(
                                                 modifier = Modifier.padding(vertical = 18.dp, horizontal = 10.dp),
@@ -218,7 +229,7 @@ fun SymptomScreen(
                                                     )
                                                 }
                                                 Text(
-                                                    text = shortCategoryLabel(cat),
+                                                    text = label,
                                                     style = MaterialTheme.typography.titleSmall,
                                                     color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer
                                                     else MaterialTheme.colorScheme.onSurface,
@@ -243,9 +254,9 @@ fun SymptomScreen(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Column(modifier = Modifier.weight(1f)) {
-                                        Text("Where do you feel it?", style = MaterialTheme.typography.titleSmall)
+                                        Text(AiGuideStrings.symWherePrompt.get(lang), style = MaterialTheme.typography.titleSmall)
                                         Text(
-                                            "Selected area: ${selectedOrgan.name.get(lang)}",
+                                            "${AiGuideStrings.symSelectedPrefix.get(lang)}: ${selectedOrgan.name.get(lang)}",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.primary
                                         )
@@ -282,14 +293,14 @@ fun SymptomScreen(
                             shape = RoundedCornerShape(16.dp),
                             modifier = Modifier.fillMaxWidth().height(54.dp).testTag("symptom_next_step_btn")
                         ) {
-                            Text("Continue")
+                            Text(AiGuideStrings.symContinue.get(lang))
                             Spacer(Modifier.width(8.dp))
                             Icon(Icons.AutoMirrored.Rounded.ArrowForward, contentDescription = null, modifier = Modifier.size(18.dp))
                         }
                     }
                 }
 
-                // STEP 2: Alma-inspired Intensity Slider & Simple Notes
+                // STEP 2: 4 clear, focused follow-up questions with big quick-tap chips
                 1 -> {
                     item {
                         ClinicalCard {
@@ -300,29 +311,89 @@ fun SymptomScreen(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        "$category • ${selectedOrgan.name.get(lang)}",
+                                        "$categoryLabel • ${selectedOrgan.name.get(lang)}",
                                         style = MaterialTheme.typography.titleSmall,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
-                                    Text(
-                                        "Change",
-                                        style = MaterialTheme.typography.labelLarge,
                                         color = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .clickable { step = 0 }
-                                            .padding(horizontal = 10.dp, vertical = 8.dp)
+                                        fontWeight = FontWeight.Bold
                                     )
+                                    Surface(
+                                        onClick = { step = 0 },
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f),
+                                        modifier = Modifier.heightIn(min = 48.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                AiGuideStrings.symChange.get(lang),
+                                                style = MaterialTheme.typography.labelLarge,
+                                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                                            )
+                                        }
+                                    }
                                 }
 
-                                // Intensity 1-10 slider
+                                // Q1: When did it start?
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(AiGuideStrings.symQWhenStarted.get(lang), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        startOptions.forEachIndexed { idx, opt ->
+                                            FilterChip(
+                                                selected = startChoiceIdx == idx,
+                                                onClick = { startChoiceIdx = idx },
+                                                label = { Text(opt) }
+                                            )
+                                        }
+                                    }
+                                }
+
+                                // Q2: How often does it happen?
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(AiGuideStrings.symQHowOften.get(lang), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        freqOptions.forEachIndexed { idx, opt ->
+                                            FilterChip(
+                                                selected = freqChoiceIdx == idx,
+                                                onClick = { freqChoiceIdx = idx },
+                                                label = { Text(opt) }
+                                            )
+                                        }
+                                    }
+                                }
+
+                                // Q3: Is it getting better or worse?
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(AiGuideStrings.symQTrend.get(lang), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        trendOptions.forEachIndexed { idx, opt ->
+                                            FilterChip(
+                                                selected = trendChoiceIdx == idx,
+                                                onClick = { trendChoiceIdx = idx },
+                                                label = { Text(opt) }
+                                            )
+                                        }
+                                    }
+                                }
+
+                                // Q4: How strong does it feel?
                                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Text("How strong is it?", style = MaterialTheme.typography.titleMedium)
+                                        Text(AiGuideStrings.symQSeverity.get(lang), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                                         Surface(
                                             shape = RoundedCornerShape(999.dp),
                                             color = if (severityFloat >= 7f) MaterialTheme.colorScheme.errorContainer
@@ -345,74 +416,40 @@ fun SymptomScreen(
                                         modifier = Modifier.testTag("symptom_severity_slider")
                                     )
                                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                        Text("Mild (1)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                        Text("Moderate (5)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                        Text("Severe (10)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Text(AiGuideStrings.symSeverityMild.get(lang), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Text(AiGuideStrings.symSeverityMod.get(lang), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Text(AiGuideStrings.symSeveritySevere.get(lang), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
                                 }
 
                                 OutlinedTextField(
                                     value = description,
                                     onValueChange = { description = it },
-                                    label = { Text("Short note (in your own words)") },
-                                    placeholder = { Text("e.g., Mild pressure behind eyes after work") },
+                                    label = { Text(AiGuideStrings.symNoteLabel.get(lang)) },
+                                    placeholder = { Text(AiGuideStrings.symNoteHint.get(lang)) },
                                     minLines = 2,
                                     maxLines = 4,
                                     shape = RoundedCornerShape(14.dp),
                                     modifier = Modifier.fillMaxWidth().testTag("symptom_description_input")
                                 )
 
-                                // Progressive Disclosure for extra fields
                                 ExpandableInfoSection(
-                                    title = "Add optional details (date, triggers, duration)",
+                                    title = AiGuideStrings.symExtraToggle.get(lang),
                                     expanded = showExtraFields,
                                     onToggle = { showExtraFields = !showExtraFields }
                                 ) {
                                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                                            OutlinedTextField(
-                                                value = startedDate,
-                                                onValueChange = { startedDate = it },
-                                                label = { Text("Start date") },
-                                                singleLine = true,
-                                                modifier = Modifier.weight(1f)
-                                            )
-                                            OutlinedTextField(
-                                                value = durationText,
-                                                onValueChange = { durationText = it },
-                                                label = { Text("Duration") },
-                                                singleLine = true,
-                                                modifier = Modifier.weight(1f)
-                                            )
-                                        }
-                                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                                            OutlinedTextField(
-                                                value = discomfortType,
-                                                onValueChange = { discomfortType = it },
-                                                label = { Text("Type") },
-                                                singleLine = true,
-                                                modifier = Modifier.weight(1f)
-                                            )
-                                            OutlinedTextField(
-                                                value = frequency,
-                                                onValueChange = { frequency = it },
-                                                label = { Text("How often") },
-                                                singleLine = true,
-                                                modifier = Modifier.weight(1f)
-                                            )
-                                        }
                                         OutlinedTextField(
                                             value = triggers,
                                             onValueChange = { triggers = it },
-                                            label = { Text("Possible triggers (optional)") },
-                                            placeholder = { Text("e.g., short sleep, missed meal") },
+                                            label = { Text(AiGuideStrings.symTriggersLabel.get(lang)) },
                                             singleLine = true,
                                             modifier = Modifier.fillMaxWidth()
                                         )
                                         OutlinedTextField(
                                             value = observations,
                                             onValueChange = { observations = it },
-                                            label = { Text("Other observations") },
+                                            label = { Text(AiGuideStrings.symObservationsLabel.get(lang)) },
                                             maxLines = 3,
                                             modifier = Modifier.fillMaxWidth()
                                         )
@@ -429,9 +466,9 @@ fun SymptomScreen(
                                 shape = RoundedCornerShape(16.dp),
                                 modifier = Modifier.height(54.dp)
                             ) {
-                                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", modifier = Modifier.size(18.dp))
+                                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = AiGuideStrings.symBack.get(lang), modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(4.dp))
-                                Text("Back")
+                                Text(AiGuideStrings.symBack.get(lang))
                             }
                             Button(
                                 onClick = {
@@ -439,11 +476,11 @@ fun SymptomScreen(
                                     onSubmit(
                                         selectedOrganId,
                                         category,
-                                        description.ifBlank { "$category observation near ${selectedOrgan.name.en}" },
-                                        discomfortType,
-                                        startedDate,
-                                        durationText,
-                                        frequency,
+                                        description.ifBlank { "$categoryLabel (${selectedOrgan.name.get(lang)})" },
+                                        chosenTrend,
+                                        todayKey,
+                                        chosenStart,
+                                        chosenFreq,
                                         severityFloat.roundToInt(),
                                         triggers,
                                         observations
@@ -455,13 +492,13 @@ fun SymptomScreen(
                             ) {
                                 Icon(Icons.Rounded.HealthAndSafety, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(8.dp))
-                                Text("Save & Check Safety")
+                                Text(AiGuideStrings.symSaveCheck.get(lang), maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
                     }
                 }
 
-                // STEP 3: Clear Emergency Gate OR Calm Streaming Guidance + Edit/Undo
+                // STEP 3: Clear separation — (1) Safety Check, (2) What you reported, (3) Simple explanation + actions
                 else -> {
                     if (safetyAssessment?.isEmergency == true) {
                         item {
@@ -479,15 +516,58 @@ fun SymptomScreen(
                             ClinicalCard(containerColor = MaterialTheme.swadehColors.mintContainer.copy(alpha = 0.65f)) {
                                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                     Text(
-                                        "Saved • Safety Check: ${safetyAssessment.urgencyLevel}",
+                                        text = safetyAssessment.urgencyLevel,
                                         style = MaterialTheme.typography.titleSmall,
                                         color = MaterialTheme.swadehColors.onMintContainer,
                                         fontWeight = FontWeight.Bold
                                     )
                                     Text(
-                                        safetyAssessment.guidance,
+                                        text = safetyAssessment.guidance,
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = MaterialTheme.swadehColors.onMintContainer
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // What you reported summary card
+                    item {
+                        ClinicalCard {
+                            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    text = AiGuideStrings.symSummaryReportedTitle.get(lang),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = "$categoryLabel • ${selectedOrgan.name.get(lang)} • ${severityFloat.roundToInt()}/10",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    listOf(chosenStart, chosenFreq, chosenTrend).forEach { chip ->
+                                        Surface(
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = MaterialTheme.colorScheme.surfaceVariant
+                                        ) {
+                                            Text(
+                                                text = chip,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                                if (description.isNotBlank()) {
+                                    Text(
+                                        text = description,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
                             }
@@ -504,33 +584,67 @@ fun SymptomScreen(
                                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                                 ) {
                                     CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.5.dp)
-                                    Text("Preparing simple educational guidance…", style = MaterialTheme.typography.bodyMedium)
+                                    Text(AiGuideStrings.symSummaryLoading.get(lang), style = MaterialTheme.typography.bodyMedium)
                                 }
                             }
                         }
                         is AiResponseState.Streaming, is AiResponseState.Success -> {
-                            val text = if (aiState is AiResponseState.Streaming) aiState.text else (aiState as AiResponseState.Success).text
+                            val rawText = if (aiState is AiResponseState.Streaming) aiState.text else (aiState as AiResponseState.Success).text
+                            val text = cleanReadableHealthText(rawText)
                             item {
                                 ClinicalCard {
-                                    Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
                                             horizontalArrangement = Arrangement.SpaceBetween,
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
-                                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                modifier = Modifier.weight(1f)
+                                            ) {
                                                 Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
-                                                Text("Educational Guidance", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                                Text(AiGuideStrings.symSummaryGuideTitle.get(lang), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                                             }
                                             IconButton(onClick = { if (isSpeaking) onStopSpeak() else onSpeak(text) }) {
                                                 Icon(
                                                     if (isSpeaking) Icons.Rounded.Stop else Icons.Rounded.VolumeUp,
-                                                    contentDescription = "Read aloud",
+                                                    contentDescription = if (isSpeaking) AiGuideStrings.btnStop.get(lang) else AiGuideStrings.btnListen.get(lang),
                                                     tint = MaterialTheme.colorScheme.primary
                                                 )
                                             }
                                         }
-                                        Text(text, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface)
+                                        Text(text, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
+
+                                        // Quick links to 3D body & AI Guide
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                            OutlinedButton(
+                                                onClick = { onSelectOrganIn3D(selectedOrganId) },
+                                                shape = RoundedCornerShape(14.dp),
+                                                modifier = Modifier.weight(1f).height(48.dp)
+                                            ) {
+                                                Icon(Icons.Rounded.AccessibilityNew, contentDescription = null, modifier = Modifier.size(17.dp))
+                                                Spacer(Modifier.width(5.dp))
+                                                Text(AiGuideStrings.btnExplore3D.get(lang), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            }
+                                            Button(
+                                                onClick = {
+                                                    val q = when (lang) {
+                                                        AppLanguage.EN -> "I have $categoryLabel near my ${selectedOrgan.name.en} (started $chosenStart, $chosenFreq, $chosenTrend, ${severityFloat.roundToInt()}/10). $description"
+                                                        AppLanguage.HI -> "मुझे ${selectedOrgan.name.hi} के पास $categoryLabel है ($chosenStart से, $chosenFreq, $chosenTrend, ${severityFloat.roundToInt()}/10)। $description"
+                                                        AppLanguage.MR -> "मला ${selectedOrgan.name.mr} जवळ $categoryLabel आहे ($chosenStart पासून, $chosenFreq, $chosenTrend, ${severityFloat.roundToInt()}/10). $description"
+                                                    }.trim()
+                                                    onAskAiGuide(q)
+                                                },
+                                                shape = RoundedCornerShape(14.dp),
+                                                modifier = Modifier.weight(1f).height(48.dp).testTag("symptom_ask_ai_button")
+                                            ) {
+                                                Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(17.dp))
+                                                Spacer(Modifier.width(5.dp))
+                                                Text(AiGuideStrings.symAskAiBtn.get(lang), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -538,9 +652,11 @@ fun SymptomScreen(
                         is AiResponseState.Error -> item {
                             ClinicalCard(containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f)) {
                                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    Text("AI Guidance Unavailable", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.error)
-                                    Text(aiState.message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onErrorContainer)
-                                    Text("Your symptom entry has still been saved privately.", style = MaterialTheme.typography.bodySmall)
+                                    Text(
+                                        AiGuideStrings.symSummaryError.get(lang),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onErrorContainer
+                                    )
                                 }
                             }
                         }
@@ -568,7 +684,7 @@ fun SymptomScreen(
                                 shape = RoundedCornerShape(14.dp),
                                 modifier = Modifier.weight(1f).height(48.dp)
                             ) {
-                                Text("Log Another")
+                                Text(AiGuideStrings.symLogAnother.get(lang), maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
                     }

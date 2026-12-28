@@ -40,8 +40,12 @@ object AppStrings {
     val navProfile = LocalizedText("My Profile", "मेरी प्रोफ़ाइल", "माझी प्रोफाइल")
     val navSettings = LocalizedText("Profile & Settings", "प्रोफ़ाइल और सेटिंग्स", "प्रोफाइल आणि सेटिंग्ज")
 
-    val everydayMode = LocalizedText("Everyday", "सरल भाषा", "सोपी भाषा")
-    val studentMode = LocalizedText("Student", "छात्र मोड", "विद्यार्थी मोड")
+    val navNutrition = LocalizedText("Food Guide", "भोजन गाइड", "अन्न गाइड")
+    val navFamily = LocalizedText("Family Profiles", "परिवार प्रोफ़ाइल", "कुटुंब प्रोफाइल्स")
+
+    val everydayMode = LocalizedText("Basic", "सरल", "सोपे")
+    val familyMode = LocalizedText("Family", "परिवार", "कुटुंब")
+    val studentMode = LocalizedText("Detailed", "विस्तृत", "सविस्तर")
 
     val quickExplore = LocalizedText("Explore My Body", "मेरा शरीर देखें", "माझे शरीर पहा")
     val quickSymptom = LocalizedText("Record Symptom", "लक्षण दर्ज करें", "लक्षण नोंदवा")

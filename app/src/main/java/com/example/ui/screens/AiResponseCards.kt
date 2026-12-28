@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -22,18 +23,25 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.OpenInNew
 import androidx.compose.material.icons.rounded.AccessibilityNew
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.Insights
+import androidx.compose.material.icons.rounded.Lightbulb
+import androidx.compose.material.icons.rounded.LocalHospital
 import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Translate
+import androidx.compose.material.icons.rounded.UnfoldLess
+import androidx.compose.material.icons.rounded.UnfoldMore
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Warning
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -55,40 +63,56 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.core.SafetyTier
+import com.example.data.AiGuideStrings
 import com.example.data.AnatomyCatalog
 import com.example.data.AppLanguage
 import com.example.data.AuthorizedHealthContextConfig
 import com.example.data.ChatMessage
+import com.example.data.ExplanationDepth
+import com.example.data.LocalizedText
 import com.example.data.MedicalKnowledgeBase
 import com.example.data.MedicalKnowledgeEntry
+import com.example.data.cleanReadableHealthText
 import com.example.ui.components.ExpandableInfoSection
 import com.example.ui.theme.swadehColors
 
 /**
- * Renders a verified, structured educational AI response card that visually separates
- * Confirmed Medical Facts (mint + verified source ID) from Possible Explanations
- * (cautious amber/blue wording, never diagnostic), plus traceable source chips,
- * user-authorized context badges, 3D organ jump links, and progressive disclosure.
+ * Simple-first, warm, readable AI Health Guide response card designed so ordinary
+ * Indian families and older adults can understand every answer within a few seconds.
+ * Shows clean localized EN / HI / MR headings, zero internal source IDs in prose or
+ * chips, immediate definitions of medical words, and one-tap Explain More,
+ * Explain Simply, Listen, Translate, and Explore in 3D actions.
  */
 @Composable
 fun StructuredAiMessageCard(
     msg: ChatMessage,
     lang: AppLanguage,
     isSpeaking: Boolean,
-    onSpeak: (String) -> Unit,
+    isBusy: Boolean = false,
+    onSpeak: (String, AppLanguage) -> Unit,
     onStopSpeak: () -> Unit,
     onOpenOrgan3D: (String) -> Unit,
-    onSelectSource: (MedicalKnowledgeEntry) -> Unit
+    onSelectSource: (MedicalKnowledgeEntry) -> Unit,
+    onSendFollowUp: (String) -> Unit = {},
+    onTransformMessage: (ChatMessage, ExplanationDepth, AppLanguage) -> Unit = { _, _, _ -> }
 ) {
     val structured = msg.structured
+    val cardLang = AppLanguage.fromCode(msg.languageCode.ifBlank { lang.code })
     val mintColors = MaterialTheme.swadehColors
-    var expandCare by remember(msg.id) { mutableStateOf(false) }
-    var expandWarnings by remember(msg.id) { mutableStateOf(msg.safetyAssessment?.tier == SafetyTier.URGENT_WARNING) }
+
+    var expandFacts by remember(msg.id) { mutableStateOf(msg.explanationDepth != ExplanationDepth.BASIC) }
+    var expandLearnMore by remember(msg.id) { mutableStateOf(msg.explanationDepth == ExplanationDepth.LEARNING) }
     var expandQuestions by remember(msg.id) { mutableStateOf(false) }
     var expandSources by remember(msg.id) { mutableStateOf(msg.isError) }
 
+    val depthLabel = when (msg.explanationDepth) {
+        ExplanationDepth.BASIC -> AiGuideStrings.depthBasic.get(cardLang)
+        ExplanationDepth.DETAILED -> AiGuideStrings.depthDetailed.get(cardLang)
+        ExplanationDepth.LEARNING -> AiGuideStrings.depthLearning.get(cardLang)
+    }
+
     Surface(
-        shape = RoundedCornerShape(22.dp),
+        shape = RoundedCornerShape(24.dp),
         color = if (msg.isError) MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f) else MaterialTheme.colorScheme.surface,
         border = BorderStroke(
             width = 1.dp,
@@ -101,10 +125,10 @@ fun StructuredAiMessageCard(
         modifier = Modifier.fillMaxWidth().testTag("ai_structured_card")
     ) {
         Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            modifier = Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // Top verification header row
+            // Header: Warm "Your Health Guide" + Depth Badge
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -112,42 +136,52 @@ fun StructuredAiMessageCard(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
                 ) {
-                    Icon(
-                        imageVector = if (msg.isError) Icons.Rounded.Warning else Icons.Rounded.VerifiedUser,
-                        contentDescription = null,
-                        tint = if (msg.isError) mintColors.warning else mintColors.mint,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Text(
-                        text = if (msg.isError) "Verified Reference Fallback" else "Grounded Educational Guide",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (msg.isError) mintColors.onWarningContainer else mintColors.onMintContainer,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-                if (msg.retrievedSources.isNotEmpty()) {
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = mintColors.mintContainer
+                    Box(
+                        modifier = Modifier
+                            .size(30.dp)
+                            .clip(CircleShape)
+                            .background(if (msg.isError) mintColors.warningContainer else mintColors.mintContainer),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Text(
-                            text = "${msg.retrievedSources.size} Verified Source${if (msg.retrievedSources.size == 1) "" else "s"}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = mintColors.onMintContainer,
-                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
+                        Icon(
+                            imageVector = if (msg.isError) Icons.Rounded.Warning else Icons.Rounded.AutoAwesome,
+                            contentDescription = null,
+                            tint = if (msg.isError) mintColors.warning else mintColors.mint,
+                            modifier = Modifier.size(16.dp)
                         )
                     }
+                    Text(
+                        text = if (msg.isError) AiGuideStrings.fallbackHeader.get(cardLang) else AiGuideStrings.guideHeader.get(cardLang),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
+                ) {
+                    Text(
+                        text = depthLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
                 }
             }
 
-            // Urgent non-emergency warning callout
+            // Urgent non-emergency notice banner
             if (msg.safetyAssessment?.tier == SafetyTier.URGENT_WARNING || msg.safetyAssessment?.tier == SafetyTier.PROMPT_REVIEW) {
                 Surface(
-                    shape = RoundedCornerShape(14.dp),
+                    shape = RoundedCornerShape(16.dp),
                     color = mintColors.warningContainer,
-                    border = BorderStroke(1.dp, mintColors.warning.copy(alpha = 0.5f)),
+                    border = BorderStroke(1.dp, mintColors.warning.copy(alpha = 0.45f)),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
@@ -157,7 +191,7 @@ fun StructuredAiMessageCard(
                     ) {
                         Icon(
                             Icons.Rounded.Warning,
-                            contentDescription = "Prompt review notice",
+                            contentDescription = AiGuideStrings.whenToConsultDoctor.get(cardLang),
                             tint = mintColors.warning,
                             modifier = Modifier.size(18.dp).padding(top = 1.dp)
                         )
@@ -170,7 +204,7 @@ fun StructuredAiMessageCard(
                 }
             }
 
-            // User-authorized context chips used for this response
+            // Authorized logs indicator (compact)
             if (msg.contextUsedBadges.isNotEmpty()) {
                 Row(
                     modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
@@ -178,14 +212,14 @@ fun StructuredAiMessageCard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "Context:",
+                        text = "${AiGuideStrings.contextLabel.get(cardLang)}:",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     msg.contextUsedBadges.forEach { badge ->
                         Surface(
                             shape = RoundedCornerShape(999.dp),
-                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f)
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
                         ) {
                             Text(
                                 text = badge,
@@ -198,158 +232,199 @@ fun StructuredAiMessageCard(
                 }
             }
 
-            // Main Summary
+            // 1. MAIN ANSWER (2-3 simple, friendly sentences)
             Text(
-                text = structured?.plainSummary ?: msg.text,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurface
+                text = cleanReadableHealthText(structured?.plainSummary ?: msg.text),
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+                lineHeight = MaterialTheme.typography.bodyLarge.lineHeight
             )
 
-            // Guardrail transparency notice if post-check softened any phrasing or removed unverified IDs
-            if (msg.safetySanitized) {
+            // Medical words explained immediately
+            if (structured != null && structured.glossaryTerms.isNotEmpty()) {
                 Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
-                    modifier = Modifier.fillMaxWidth()
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.4f),
+                    modifier = Modifier.fillMaxWidth().testTag("glossary_terms_section")
                 ) {
-                    Row(
-                        modifier = Modifier.padding(10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Icon(
-                            Icons.Rounded.Shield,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.secondary,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Text(
-                            text = "Safety filter verified this reply: unverified citations or diagnostic phrasing were automatically removed.",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                Icons.Rounded.Lightbulb,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = AiGuideStrings.medicalWordsExplained.get(cardLang),
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        structured.glossaryTerms.forEach { item ->
+                            Text(
+                                text = "• ${cleanReadableHealthText(item.term)}: ${cleanReadableHealthText(item.meaning)}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
                     }
                 }
             }
 
             if (structured != null) {
-                // SECTION 1: Confirmed Medical Facts (Mint badge + mandatory traceable source pill)
-                if (structured.confirmedFacts.isNotEmpty()) {
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = mintColors.mintContainer.copy(alpha = 0.42f),
-                        border = BorderStroke(1.dp, mintColors.mint.copy(alpha = 0.3f)),
-                        modifier = Modifier.fillMaxWidth().testTag("confirmed_facts_section")
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Icon(
-                                    Icons.Rounded.CheckCircle,
-                                    contentDescription = null,
-                                    tint = mintColors.mint,
-                                    modifier = Modifier.size(17.dp)
-                                )
-                                Text(
-                                    text = "Confirmed Medical Facts",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = mintColors.onMintContainer,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                            structured.confirmedFacts.forEach { fact ->
-                                val sourceEntry = MedicalKnowledgeBase.findById(fact.sourceId)
-                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    Text(
-                                        text = "• ${fact.statement}",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    )
-                                    if (sourceEntry != null) {
-                                        SourcePillChip(
-                                            entry = sourceEntry,
-                                            onClick = { onSelectSource(sourceEntry) }
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // SECTION 2: Possible Explanations (clearly distinct cautious styling — NOT a diagnosis)
+                // 2. POSSIBLE EXPLANATIONS (short, everyday, cautious bullets)
                 if (structured.possibleExplanations.isNotEmpty()) {
                     Surface(
                         shape = RoundedCornerShape(16.dp),
-                        color = mintColors.warningContainer.copy(alpha = 0.35f),
-                        border = BorderStroke(1.dp, mintColors.warning.copy(alpha = 0.32f)),
+                        color = mintColors.warningContainer.copy(alpha = 0.34f),
+                        border = BorderStroke(1.dp, mintColors.warning.copy(alpha = 0.25f)),
                         modifier = Modifier.fillMaxWidth().testTag("possible_explanations_section")
                     ) {
                         Column(
-                            modifier = Modifier.padding(12.dp),
+                            modifier = Modifier.padding(14.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 Icon(
                                     Icons.Rounded.HelpOutline,
                                     contentDescription = null,
                                     tint = mintColors.warning,
-                                    modifier = Modifier.size(17.dp)
+                                    modifier = Modifier.size(18.dp)
                                 )
                                 Column {
                                     Text(
-                                        text = "Possible Explanations",
+                                        text = AiGuideStrings.possibleExplanations.get(cardLang),
                                         style = MaterialTheme.typography.labelLarge,
                                         color = mintColors.onWarningContainer,
                                         fontWeight = FontWeight.Bold
                                     )
                                     Text(
-                                        text = "Educational possibilities — not a diagnosis",
+                                        text = AiGuideStrings.notADiagnosis.get(cardLang),
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = mintColors.onWarningContainer.copy(alpha = 0.8f)
+                                        color = mintColors.onWarningContainer.copy(alpha = 0.85f)
                                     )
                                 }
                             }
                             structured.possibleExplanations.forEach { exp ->
-                                val sourceEntry = exp.sourceId.takeIf { exp.verifiedSource && it.isNotBlank() }
-                                    ?.let { MedicalKnowledgeBase.findById(it) }
-                                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                    Text(
-                                        text = exp.title,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.Bold,
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    )
-                                    Text(
-                                        text = exp.explanation,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                    if (sourceEntry != null) {
-                                        SourcePillChip(
-                                            entry = sourceEntry,
-                                            onClick = { onSelectSource(sourceEntry) }
-                                        )
-                                    }
-                                }
+                                val titleClean = cleanReadableHealthText(exp.title)
+                                val detailClean = cleanReadableHealthText(exp.explanation)
+                                Text(
+                                    text = if (titleClean.isNotBlank() && titleClean != "Possible factor") {
+                                        "• $titleClean — $detailClean"
+                                    } else {
+                                        "• $detailClean"
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
                             }
                         }
                     }
                 }
 
-                // SECTION 3: Authorized Personal Observations Link
+                // 3. WHAT YOU CAN DO (practical everyday steps — always visible!)
+                if (structured.selfCareSteps.isNotEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = mintColors.mintContainer.copy(alpha = 0.42f),
+                        border = BorderStroke(1.dp, mintColors.mint.copy(alpha = 0.25f)),
+                        modifier = Modifier.fillMaxWidth().testTag("self_care_section")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(7.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(7.dp)
+                            ) {
+                                Icon(
+                                    Icons.Rounded.FavoriteBorder,
+                                    contentDescription = null,
+                                    tint = mintColors.mint,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = AiGuideStrings.whatYouCanDo.get(cardLang),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = mintColors.onMintContainer,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            structured.selfCareSteps.forEach { step ->
+                                Text(
+                                    text = "• ${cleanReadableHealthText(step)}",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 4. WHEN TO CONSULT A DOCTOR (warning signs clearly highlighted)
+                if (structured.whenToSeeDoctor.isNotBlank() || structured.warningSigns.isNotEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.28f)),
+                        modifier = Modifier.fillMaxWidth().testTag("when_to_see_doctor_section")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(7.dp)
+                            ) {
+                                Icon(
+                                    Icons.Rounded.LocalHospital,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = AiGuideStrings.whenToConsultDoctor.get(cardLang),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            if (structured.whenToSeeDoctor.isNotBlank()) {
+                                Text(
+                                    text = cleanReadableHealthText(structured.whenToSeeDoctor),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                            }
+                            structured.warningSigns.forEach { sign ->
+                                Text(
+                                    text = "• ${cleanReadableHealthText(sign)}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Authorized Personal Observations Link
                 if (structured.contextLinks.isNotEmpty()) {
                     Surface(
                         shape = RoundedCornerShape(14.dp),
-                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.32f),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(
@@ -367,20 +442,20 @@ fun StructuredAiMessageCard(
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Text(
-                                    text = "How Your Authorized Logs Relate (Patterns Only)",
+                                    text = AiGuideStrings.authorizedLogs.get(cardLang),
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.primary,
                                     fontWeight = FontWeight.Bold
                                 )
                             }
                             structured.contextLinks.forEach { line ->
-                                Text("• $line", style = MaterialTheme.typography.bodySmall)
+                                Text("• ${cleanReadableHealthText(line)}", style = MaterialTheme.typography.bodySmall)
                             }
                         }
                     }
                 }
 
-                // Related 3D Organs quick-jump row
+                // 3D Organ quick links
                 if (structured.relatedOrgans.isNotEmpty()) {
                     Row(
                         modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
@@ -393,22 +468,22 @@ fun StructuredAiMessageCard(
                                 onClick = { onOpenOrgan3D(organId) },
                                 shape = RoundedCornerShape(999.dp),
                                 color = MaterialTheme.colorScheme.secondaryContainer,
-                                modifier = Modifier.testTag("ai_organ_link_$organId")
+                                modifier = Modifier.heightIn(min = 48.dp).testTag("ai_organ_link_$organId")
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
                                     Icon(
                                         Icons.Rounded.AccessibilityNew,
                                         contentDescription = null,
                                         tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                                        modifier = Modifier.size(15.dp)
+                                        modifier = Modifier.size(16.dp)
                                     )
                                     Text(
-                                        text = "View ${organ.name.get(lang)} in 3D",
-                                        style = MaterialTheme.typography.labelSmall,
+                                        text = "${AiGuideStrings.btnExplore3D.get(cardLang)} • ${organ.name.get(cardLang)}",
+                                        style = MaterialTheme.typography.labelMedium,
                                         color = MaterialTheme.colorScheme.onSecondaryContainer,
                                         fontWeight = FontWeight.SemiBold
                                     )
@@ -418,67 +493,80 @@ fun StructuredAiMessageCard(
                     }
                 }
 
-                // Progressive Disclosure Sections
-                if (structured.selfCareSteps.isNotEmpty()) {
+                // Expandable: What we know (clean facts with organization pill only — NO raw SRC IDs!)
+                if (structured.confirmedFacts.isNotEmpty()) {
                     ExpandableInfoSection(
-                        title = "General Supportive Self-Care (${structured.selfCareSteps.size})",
-                        expanded = expandCare,
-                        onToggle = { expandCare = !expandCare }
+                        title = "${AiGuideStrings.whatWeKnow.get(cardLang)} (${structured.confirmedFacts.size})",
+                        expanded = expandFacts,
+                        onToggle = { expandFacts = !expandFacts }
                     ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            structured.selfCareSteps.forEach { step ->
-                                Text("• $step", style = MaterialTheme.typography.bodySmall)
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            structured.confirmedFacts.forEach { fact ->
+                                val sourceEntry = MedicalKnowledgeBase.findById(fact.sourceId)
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.Top
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.CheckCircle,
+                                            contentDescription = null,
+                                            tint = mintColors.mint,
+                                            modifier = Modifier.size(15.dp).padding(top = 2.dp)
+                                        )
+                                        Text(
+                                            text = cleanReadableHealthText(fact.statement),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                    }
+                                    if (sourceEntry != null) {
+                                        SourcePillChip(
+                                            entry = sourceEntry,
+                                            onClick = { onSelectSource(sourceEntry) }
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
                 }
 
-                if (structured.warningSigns.isNotEmpty()) {
+                // Expandable: Learn more
+                if (structured.learnMoreText.isNotBlank()) {
                     ExpandableInfoSection(
-                        title = "Warning Signs — When to Seek Care (${structured.warningSigns.size})",
-                        expanded = expandWarnings,
-                        onToggle = { expandWarnings = !expandWarnings }
+                        title = AiGuideStrings.learnMore.get(cardLang),
+                        expanded = expandLearnMore,
+                        onToggle = { expandLearnMore = !expandLearnMore }
                     ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            structured.warningSigns.forEach { sign ->
-                                Text(
-                                    "• $sign",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.error
-                                )
-                            }
-                        }
+                        Text(
+                            text = cleanReadableHealthText(structured.learnMoreText),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
                     }
                 }
 
+                // Expandable: Questions for your doctor
                 if (structured.doctorQuestions.isNotEmpty()) {
                     ExpandableInfoSection(
-                        title = "Questions for Your Doctor (${structured.doctorQuestions.size})",
+                        title = "${AiGuideStrings.doctorQuestions.get(cardLang)} (${structured.doctorQuestions.size})",
                         expanded = expandQuestions,
                         onToggle = { expandQuestions = !expandQuestions }
                     ) {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             structured.doctorQuestions.forEach { q ->
-                                Text("• $q", style = MaterialTheme.typography.bodySmall)
+                                Text("• ${cleanReadableHealthText(q)}", style = MaterialTheme.typography.bodySmall)
                             }
                         }
                     }
                 }
-
-                // Uncertainty / evidence transparency note
-                if (structured.uncertaintyNote.isNotBlank()) {
-                    Text(
-                        text = "Evidence limit: ${structured.uncertaintyNote}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
             }
 
-            // Traceable Verified Sources Accordion
+            // Separate clean Sources section (NO raw [SRC-...] IDs shown!)
             if (msg.retrievedSources.isNotEmpty()) {
                 ExpandableInfoSection(
-                    title = "Verified Sources & References (${msg.retrievedSources.size})",
+                    title = "${AiGuideStrings.sourcesTitle.get(cardLang)} (${msg.retrievedSources.size})",
                     expanded = expandSources,
                     onToggle = { expandSources = !expandSources }
                 ) {
@@ -512,7 +600,7 @@ fun StructuredAiMessageCard(
                                     }
                                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                         Text(
-                                            text = "${src.organization} • ${src.id}",
+                                            text = src.organization,
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.primary,
                                             fontWeight = FontWeight.Bold
@@ -538,30 +626,176 @@ fun StructuredAiMessageCard(
                 }
             }
 
-            // Footer: Educational note + TTS read aloud button
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = if (msg.modelUsed.isNotBlank()) "Educational only • ${msg.modelUsed}" else "Educational information only",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f)
-                )
-                IconButton(
-                    onClick = { if (isSpeaking) onStopSpeak() else onSpeak(msg.text) },
-                    modifier = Modifier.testTag("ai_tts_button")
+            // Friendly safety filter notice if unverified text was softened
+            if (msg.safetySanitized) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Icon(
-                        if (isSpeaking) Icons.Rounded.Stop else Icons.Rounded.VolumeUp,
-                        contentDescription = if (isSpeaking) "Stop reading" else "Read reply aloud",
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(20.dp)
-                    )
+                    Row(
+                        modifier = Modifier.padding(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            Icons.Rounded.Shield,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = AiGuideStrings.safetySoftenedNote.get(cardLang),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                    }
                 }
             }
+
+            // One-tap Action Bar: Explain More | Explain Simply | Listen | Translate
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                // Listen / Stop
+                Surface(
+                    onClick = {
+                        if (isSpeaking) onStopSpeak()
+                        else onSpeak(structured?.toPlainReadableText(cardLang) ?: msg.text, cardLang)
+                    },
+                    shape = RoundedCornerShape(999.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.75f),
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("ai_tts_button")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            if (isSpeaking) Icons.Rounded.Stop else Icons.Rounded.VolumeUp,
+                            contentDescription = if (isSpeaking) AiGuideStrings.btnStop.get(cardLang) else AiGuideStrings.btnListen.get(cardLang),
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.size(17.dp)
+                        )
+                        Text(
+                            text = if (isSpeaking) AiGuideStrings.btnStop.get(cardLang) else AiGuideStrings.btnListen.get(cardLang),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+
+                // Explain More / Explain Simply
+                if (!msg.isError && msg.originalQuestion.isNotBlank()) {
+                    if (msg.explanationDepth != ExplanationDepth.LEARNING) {
+                        val nextDepth = msg.explanationDepth.nextDeeper()
+                        Surface(
+                            onClick = { if (!isBusy) onTransformMessage(msg, nextDepth, cardLang) },
+                            shape = RoundedCornerShape(999.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier.heightIn(min = 48.dp).testTag("ai_explain_more_button")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(Icons.Rounded.UnfoldMore, contentDescription = null, modifier = Modifier.size(17.dp))
+                                Text(
+                                    text = AiGuideStrings.btnExplainMore.get(cardLang),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+                    if (msg.explanationDepth != ExplanationDepth.BASIC) {
+                        Surface(
+                            onClick = { if (!isBusy) onTransformMessage(msg, ExplanationDepth.BASIC, cardLang) },
+                            shape = RoundedCornerShape(999.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier.heightIn(min = 48.dp).testTag("ai_explain_simply_button")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(Icons.Rounded.UnfoldLess, contentDescription = null, modifier = Modifier.size(17.dp))
+                                Text(
+                                    text = AiGuideStrings.btnExplainSimply.get(cardLang),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+
+                    // Translate reply EN -> HI -> MR -> EN
+                    val nextLang = when (cardLang) {
+                        AppLanguage.EN -> AppLanguage.HI
+                        AppLanguage.HI -> AppLanguage.MR
+                        AppLanguage.MR -> AppLanguage.EN
+                    }
+                    Surface(
+                        onClick = { if (!isBusy) onTransformMessage(msg, msg.explanationDepth, nextLang) },
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("ai_translate_button")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(Icons.Rounded.Translate, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Text(
+                                text = "${AiGuideStrings.btnTranslate.get(cardLang)} (${nextLang.nativeLabel})",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Follow-up suggestion chips
+            if (structured != null && structured.followUpSuggestions.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = AiGuideStrings.followUpTitle.get(cardLang),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        structured.followUpSuggestions.forEach { q ->
+                            AssistChip(
+                                onClick = { if (!isBusy) onSendFollowUp(q) },
+                                label = { Text(cleanReadableHealthText(q), maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Short safety disclaimer at bottom
+            Text(
+                text = structured?.safetyBannerNote?.takeIf { it.isNotBlank() }?.let { cleanReadableHealthText(it) }
+                    ?: AiGuideStrings.educationalFooter.get(cardLang),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
 }
@@ -576,21 +810,21 @@ private fun SourcePillChip(
         shape = RoundedCornerShape(999.dp),
         color = MaterialTheme.colorScheme.surface,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
-        modifier = Modifier.testTag("source_chip_${entry.id}")
+        modifier = Modifier.heightIn(min = 48.dp).testTag("source_chip_${entry.id}")
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
         ) {
             Icon(
                 Icons.Rounded.VerifiedUser,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(13.dp)
+                modifier = Modifier.size(14.dp)
             )
             Text(
-                text = "${entry.organization} • ${entry.id}",
+                text = entry.organization,
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.primary,
                 fontWeight = FontWeight.SemiBold
@@ -600,12 +834,14 @@ private fun SourcePillChip(
 }
 
 /**
- * Traceable source detail modal displaying exact excerpt, institution, ID, and verified link.
+ * Clean source detail sheet showing organization, title, summary, and official link.
+ * Omits raw internal IDs to stay friendly for everyday readers.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SourceDetailBottomSheet(
     entry: MedicalKnowledgeEntry,
+    lang: AppLanguage = AppLanguage.EN,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
@@ -620,7 +856,7 @@ fun SourceDetailBottomSheet(
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Icon(Icons.Rounded.VerifiedUser, contentDescription = null, tint = MaterialTheme.swadehColors.mint)
-                Text("${entry.organization} • ${entry.id}", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                Text(entry.organization, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
             }
             Text(entry.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
             Text(entry.verifiedSummary, style = MaterialTheme.typography.bodyMedium)
@@ -630,9 +866,8 @@ fun SourceDetailBottomSheet(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("Reference: ${entry.referenceLabel}", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
-                    Text("Status: ${entry.reviewedPeriod}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text("Official URL: ${entry.url}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                    Text(entry.referenceLabel, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                    Text(entry.reviewedPeriod, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
             OutlinedButton(
@@ -641,7 +876,15 @@ fun SourceDetailBottomSheet(
                         context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(entry.url)))
                     } catch (e: Exception) {
                         android.util.Log.w("SwaDehSources", "Could not open source URL: ${e.message}")
-                        android.widget.Toast.makeText(context, "No browser available to open link.", android.widget.Toast.LENGTH_SHORT).show()
+                        android.widget.Toast.makeText(
+                            context,
+                            LocalizedText(
+                                "No browser available to open link.",
+                                "लिंक खोलने के लिए ब्राउज़र उपलब्ध नहीं है।",
+                                "लिंक उघडण्यासाठी ब्राउझर उपलब्ध नाही."
+                            ).get(lang),
+                            android.widget.Toast.LENGTH_SHORT
+                        ).show()
                     }
                 },
                 shape = RoundedCornerShape(14.dp),
@@ -649,7 +892,7 @@ fun SourceDetailBottomSheet(
             ) {
                 Icon(Icons.Outlined.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
-                Text("Open Official Public Health Page")
+                Text(AiGuideStrings.officialSourceBtn.get(lang))
             }
             Spacer(Modifier.height(20.dp))
         }
@@ -657,12 +900,13 @@ fun SourceDetailBottomSheet(
 }
 
 /**
- * Explicit consent & authorization sheet controlling which personal health observations
- * the AI Health Guide may reference. Users remain in full control at all times.
+ * Explicit consent sheet controlling which personal health observations
+ * the AI Health Guide may reference. Fully localized in EN / HI / MR.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HealthContextConsentSheet(
+    lang: AppLanguage = AppLanguage.EN,
     config: AuthorizedHealthContextConfig,
     symptomsCount: Int,
     dailyLogsCount: Int,
@@ -681,47 +925,67 @@ fun HealthContextConsentSheet(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text(
-                text = "Authorize Health Context",
+                text = AiGuideStrings.healthContextTitle.get(lang),
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.Bold
             )
             Text(
-                text = "Choose which personal observations SwaDeh AI may read to tailor educational explanations. Your logs are treated strictly as self-reported patterns — never diagnoses.",
+                text = AiGuideStrings.healthContextDesc.get(lang),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
             ConsentToggleRow(
-                title = "Symptom History",
-                subtitle = "$symptomsCount saved entr${if (symptomsCount == 1) "y" else "ies"} (recent 5 used)",
+                title = LocalizedText("Symptom history", "लक्षण इतिहास", "लक्षणांचा इतिहास").get(lang),
+                subtitle = when (lang) {
+                    AppLanguage.EN -> "$symptomsCount saved entries (recent 5 used)"
+                    AppLanguage.HI -> "$symptomsCount सहेजे गए रिकॉर्ड (हाल के 5 उपयोग होते हैं)"
+                    AppLanguage.MR -> "$symptomsCount जतन नोंदी (शेवटच्या 5 वापरल्या जातात)"
+                },
                 checked = config.includeSymptomHistory,
                 testTag = "consent_toggle_symptoms",
                 onCheckedChange = { onChange(config.copy(includeSymptomHistory = it)) }
             )
             ConsentToggleRow(
-                title = "Daily Wellness Observations",
-                subtitle = "$dailyLogsCount day${if (dailyLogsCount == 1) "" else "s"} logged (sleep, water, activity, stress averages)",
+                title = LocalizedText("Daily habits", "दैनिक आदतें", "दैनिक सवयी").get(lang),
+                subtitle = when (lang) {
+                    AppLanguage.EN -> "$dailyLogsCount days logged (water, sleep, activity)"
+                    AppLanguage.HI -> "$dailyLogsCount दिन के रिकॉर्ड (पानी, नींद, गतिविधि)"
+                    AppLanguage.MR -> "$dailyLogsCount दिवसांच्या नोंदी (पाणी, झोप, हालचाल)"
+                },
                 checked = config.includeDailyObservations,
                 testTag = "consent_toggle_daily",
                 onCheckedChange = { onChange(config.copy(includeDailyObservations = it)) }
             )
             ConsentToggleRow(
-                title = "User-Verified Lab Reports",
-                subtitle = "$verifiedReportsCount verified report${if (verifiedReportsCount == 1) "" else "s"} (OCR unverified reports excluded)",
+                title = LocalizedText("Verified lab reports", "सत्यापित जांच रिपोर्ट", "तपासलेले रिपोर्ट").get(lang),
+                subtitle = when (lang) {
+                    AppLanguage.EN -> "$verifiedReportsCount verified reports"
+                    AppLanguage.HI -> "$verifiedReportsCount सत्यापित रिपोर्ट"
+                    AppLanguage.MR -> "$verifiedReportsCount तपासलेले रिपोर्ट"
+                },
                 checked = config.includeMedicalReports,
                 testTag = "consent_toggle_reports",
                 onCheckedChange = { onChange(config.copy(includeMedicalReports = it)) }
             )
             ConsentToggleRow(
-                title = "Basic Profile Context",
-                subtitle = "Age group, self-reported conditions & allergies",
+                title = LocalizedText("Basic profile", "बुनियादी प्रोफ़ाइल", "मूळ प्रोफाईल").get(lang),
+                subtitle = LocalizedText(
+                    "Age group, saved conditions & allergies",
+                    "आयु वर्ग, पुरानी समस्याएं व एलर्जी",
+                    "वयोगट, आधीचे आजार आणि ॲलर्जी"
+                ).get(lang),
                 checked = config.includeProfileBasics,
                 testTag = "consent_toggle_profile",
                 onCheckedChange = { onChange(config.copy(includeProfileBasics = it)) }
             )
             ConsentToggleRow(
-                title = "3D Anatomy Focus",
-                subtitle = selectedOrganName?.let { "Currently selected: $it" } ?: "Include organ selected in My Body viewer",
+                title = LocalizedText("Selected 3D body part", "चुना गया 3D शरीर का हिस्सा", "निवडलेला 3D अवयव").get(lang),
+                subtitle = selectedOrganName ?: LocalizedText(
+                    "Use organ selected in My Body viewer",
+                    "मेरा शरीर स्क्रीन में चुना गया अंग",
+                    "माझे शरीर स्क्रीनमध्ये निवडलेला अवयव"
+                ).get(lang),
                 checked = config.include3dOrganFocus,
                 testTag = "consent_toggle_organ",
                 onCheckedChange = { onChange(config.copy(include3dOrganFocus = it)) }

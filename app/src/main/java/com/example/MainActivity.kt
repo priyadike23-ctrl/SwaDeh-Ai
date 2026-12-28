@@ -94,9 +94,11 @@ import com.example.ui.screens.AnatomyExplorerScreen
 import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.DoctorReportScreen
+import com.example.ui.screens.FamilyProfilesScreen
 import com.example.ui.screens.HealthcareFinderScreen
 import com.example.ui.screens.LearningCentreScreen
 import com.example.ui.screens.MoreHubScreen
+import com.example.ui.screens.NutritionScreen
 import com.example.ui.screens.OnboardingScreen
 import com.example.ui.screens.ProfileSettingsScreen
 import com.example.ui.screens.ReportsScreen
@@ -144,7 +146,7 @@ private val primaryTabs = listOf(
     PrimaryTab("more", { AppStrings.navMore.get(it) }, Icons.Rounded.GridView, Icons.Outlined.GridView),
 )
 
-private val secondaryRoutes = setOf("symptoms", "timeline", "reports", "learning", "doctor_report", "finder", "settings")
+private val secondaryRoutes = setOf("symptoms", "timeline", "reports", "learning", "doctor_report", "finder", "settings", "nutrition", "family")
 
 private fun routeTitle(route: String, lang: AppLanguage): String = when (route) {
     "dashboard" -> "SwaDeh AI"
@@ -159,6 +161,8 @@ private fun routeTitle(route: String, lang: AppLanguage): String = when (route) 
     "doctor_report" -> AppStrings.navDoctorReport.get(lang)
     "finder" -> AppStrings.navFinder.get(lang)
     "settings" -> AppStrings.navSettings.get(lang)
+    "nutrition" -> AppStrings.navNutrition.get(lang)
+    "family" -> AppStrings.navFamily.get(lang)
     else -> "SwaDeh AI"
 }
 
@@ -243,8 +247,10 @@ fun SwaDehAppShell(
                     } else {
                         SwaDehRepository(context.applicationContext)
                     },
+                    initialLanguage = AppLanguage.fromCode(AuthPrefs.getLanguageCode(context, uid)),
                     initialDarkTheme = AuthPrefs.isDarkTheme(context, uid),
                     initialReducedMotion = AuthPrefs.isReducedMotion(context, uid),
+                    onLanguagePersisted = { AuthPrefs.setLanguageCode(context, uid, it.code) },
                     onDarkThemePersisted = { AuthPrefs.setDarkTheme(context, uid, it) },
                     onReducedMotionPersisted = { AuthPrefs.setReducedMotion(context, uid, it) }
                 )
@@ -254,6 +260,7 @@ fun SwaDehAppShell(
 
     val lang by vm.language.collectAsStateWithLifecycle()
     val learningMode by vm.learningMode.collectAsStateWithLifecycle()
+    val explanationDepth by vm.explanationDepth.collectAsStateWithLifecycle()
     val darkTheme by vm.darkTheme.collectAsStateWithLifecycle()
     val reducedMotion by vm.reducedMotion.collectAsStateWithLifecycle()
     val isInitialLoading by vm.isInitialLoading.collectAsStateWithLifecycle()
@@ -275,6 +282,12 @@ fun SwaDehAppShell(
     val chatLoading by vm.chatLoading.collectAsStateWithLifecycle()
     val chatStatusMessage by vm.chatStatusMessage.collectAsStateWithLifecycle()
     val chatEmergency by vm.chatEmergency.collectAsStateWithLifecycle()
+    val medicineState by vm.medicineState.collectAsStateWithLifecycle()
+    val medicineScannedCode by vm.medicineScannedCode.collectAsStateWithLifecycle()
+    val familyMembers by vm.familyMembers.collectAsStateWithLifecycle()
+    val mealLogs by vm.mealLogs.collectAsStateWithLifecycle()
+    val selectedFamilyMemberId by vm.selectedFamilyMemberId.collectAsStateWithLifecycle()
+    val mealAnalysisState by vm.mealAnalysisState.collectAsStateWithLifecycle()
     val aiContextConfig by vm.aiContextConfig.collectAsStateWithLifecycle()
     val isSpeaking by vm.isSpeaking.collectAsStateWithLifecycle()
     val toastMessage by vm.toastMessage.collectAsStateWithLifecycle()
@@ -613,10 +626,14 @@ fun SwaDehAppShell(
                                         vm.selectOrgan(organId)
                                         navigateTo("anatomy")
                                     },
+                                    onAskAiGuide = { prompt ->
+                                        vm.sendChatMessage(prompt)
+                                        navigateTo("ai_companion")
+                                    },
                                     onSubmit = { organId, cat, desc, disc, start, dur, freq, sev, trig, obs ->
                                         vm.submitSymptomAndExplain(organId, cat, desc, disc, start, dur, freq, sev, trig, obs)
                                     },
-                                    onSpeak = { vm.speak(context, it) },
+                                    onSpeak = { vm.speak(context, it, lang) },
                                     onStopSpeak = { vm.stopSpeaking() },
                                     onReset = { vm.resetSymptomAi() }
                                 )
@@ -693,6 +710,7 @@ fun SwaDehAppShell(
                                 "ai_companion" -> AiCompanionScreen(
                                     lang = lang,
                                     learningMode = learningMode,
+                                    explanationDepth = explanationDepth,
                                     messages = chatMessages,
                                     isLoading = chatLoading,
                                     statusMessage = chatStatusMessage,
@@ -711,10 +729,16 @@ fun SwaDehAppShell(
                                     onClearChat = { vm.clearChatHistory() },
                                     onLanguageChange = { vm.setLanguage(it) },
                                     onModeChange = { vm.setLearningMode(it) },
+                                    onDepthChange = { vm.setExplanationDepth(it) },
                                     onSendMessage = { vm.sendChatMessage(it) },
+                                    onTransformMessage = { msg, depth, targetLang -> vm.transformMessage(msg, depth, targetLang) },
                                     onDismissEmergency = { vm.dismissChatEmergency() },
-                                    onSpeak = { vm.speak(context, it) },
-                                    onStopSpeak = { vm.stopSpeaking() }
+                                    onSpeak = { text, speakLang -> vm.speak(context, text, speakLang) },
+                                    onStopSpeak = { vm.stopSpeaking() },
+                                    medicineState = medicineState,
+                                    medicineScannedCode = medicineScannedCode,
+                                    onIdentifyMedicine = { query, bmp -> vm.identifyMedicine(query, bmp) },
+                                    onClearMedicine = { vm.clearMedicineGuide() }
                                 )
 
                                 "learning" -> LearningCentreScreen(
@@ -743,6 +767,39 @@ fun SwaDehAppShell(
                                 )
 
                                 "finder" -> HealthcareFinderScreen(lang = lang)
+
+                                "nutrition" -> NutritionScreen(
+                                    lang = lang,
+                                    learningMode = learningMode,
+                                    profile = profile,
+                                    familyMembers = familyMembers,
+                                    selectedFamilyMemberId = selectedFamilyMemberId,
+                                    mealLogs = mealLogs,
+                                    analysisState = mealAnalysisState,
+                                    isSpeaking = isSpeaking,
+                                    onSelectFamilyMember = { vm.selectFamilyMember(it) },
+                                    onAnalyzeMeal = { food, type, bmp -> vm.analyzeMeal(food, type, bmp) },
+                                    onSaveMealLog = { type, food, src, analysis -> vm.saveMealLog(type, food, src, analysis) },
+                                    onDeleteMealLog = { vm.deleteMealLog(it) },
+                                    onClearAnalysis = { vm.clearMealAnalysis() },
+                                    onSpeak = { vm.speak(context, it) },
+                                    onStopSpeak = { vm.stopSpeaking() },
+                                    onOpenFamilyProfiles = { navigateTo("family") }
+                                )
+
+                                "family" -> FamilyProfilesScreen(
+                                    lang = lang,
+                                    profile = profile,
+                                    familyMembers = familyMembers,
+                                    onSaveMember = { id, name, rel, age, diet, notes, consent ->
+                                        vm.saveFamilyMember(id, name, rel, age, diet, notes, consent)
+                                    },
+                                    onDeleteMember = { vm.deleteFamilyMember(it) },
+                                    onLogMealForMember = { memberId ->
+                                        vm.selectFamilyMember(memberId)
+                                        navigateTo("nutrition")
+                                    }
+                                )
 
                                 "settings" -> ProfileSettingsScreen(
                                     lang = lang,

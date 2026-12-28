@@ -1,12 +1,15 @@
 package com.example.core
 
 import com.example.data.AnatomyCatalog
+import com.example.data.AppLanguage
 import com.example.data.DailyHealthLog
 import com.example.data.MedicalKnowledgeBase
 import com.example.data.PossibleExplanation
+import com.example.data.SimpleTermExplanation
 import com.example.data.SourcedClaim
 import com.example.data.StructuredAiResponse
 import com.example.data.SymptomLog
+import com.example.data.cleanReadableHealthText
 
 enum class SafetyTier {
     ROUTINE,
@@ -159,7 +162,12 @@ object SafetyEngine {
         Regex("\\b(definitely\\s+caused\\s+by\\s+your|is\\s+certainly\\s+the\\s+cause)\\b", RegexOption.IGNORE_CASE) to "Definitive causation wording softened"
     )
 
-    fun assess(text: String, severity: Int = 1, category: String = ""): SafetyAssessment {
+    fun assess(
+        text: String,
+        severity: Int = 1,
+        category: String = "",
+        lang: AppLanguage = AppLanguage.EN
+    ): SafetyAssessment {
         val matched = mutableListOf<String>()
         val categories = linkedSetOf<EmergencyCategory>()
         val normalized = text.replace(Regex("\\s+"), " ").trim()
@@ -189,19 +197,40 @@ object SafetyEngine {
         val isCrisis = EmergencyCategory.CRISIS in categories
         if (matched.isNotEmpty()) {
             val helplines = if (isCrisis) {
-                listOf("Tele-MANAS: 14416", "India Emergency: 112", "Ambulance: 108")
+                listOf("Tele-MANAS: 14416", "112", "108")
             } else {
-                listOf("India Emergency: 112", "Ambulance: 108")
+                listOf("112", "108")
             }
             val guidance = if (isCrisis) {
-                "You are not alone. Please reach out for immediate human support right now: call Tele-MANAS (free 24×7 mental health helpline in India) at 14416 or 1-800-891-4416, or call 112 if you are in immediate danger."
+                when (lang) {
+                    AppLanguage.EN -> "You are not alone. Please call Tele-MANAS (free 24×7 helpline in India) at 14416 or 1-800-891-4416, or dial 112 if you are in immediate danger."
+                    AppLanguage.HI -> "आप अकेले नहीं हैं। कृपया तुरंत Tele-MANAS (मुफ़्त 24×7 हेल्पलाइन) 14416 पर कॉल करें, या तत्काल खतरे में हों तो 112 डायल करें।"
+                    AppLanguage.MR -> "तुम्ही एकटे नाही आहात. कृपया त्वरित Tele-MANAS (मोफत 24×7 हेल्पलाइन) 14416 वर कॉल करा किंवा तातडीच्या धोक्यात असल्यास 112 डायल करा."
+                }
             } else {
-                "Call 112 (India Emergency) or 108 (Ambulance) immediately, or visit the nearest emergency department. Do not delay urgent care to read educational notes."
+                when (lang) {
+                    AppLanguage.EN -> "Please call 112 (Emergency) or 108 (Ambulance) right away, or go to the nearest emergency hospital. Do not delay urgent care."
+                    AppLanguage.HI -> "कृपया तुरंत 112 (आपातकाल) या 108 (एम्बुलेंस) पर कॉल करें, या नज़दीकी आपातकालीन अस्पताल जाएं। ज़रूरी इलाज में देरी न करें।"
+                    AppLanguage.MR -> "कृपया त्वरित 112 (आणीबाणी) किंवा 108 (रुग्णवाहिका) वर कॉल करा किंवा जवळच्या रुग्णालयात जा. तातडीच्या उपचारात उशीर करू नका."
+                }
+            }
+            val urgency = if (isCrisis) {
+                when (lang) {
+                    AppLanguage.EN -> "Immediate Support Available"
+                    AppLanguage.HI -> "तत्काल सहायता उपलब्ध है"
+                    AppLanguage.MR -> "तातडीची मदत उपलब्ध आहे"
+                }
+            } else {
+                when (lang) {
+                    AppLanguage.EN -> "Emergency — Seek Care Now"
+                    AppLanguage.HI -> "आपातकाल — तुरंत मदद लें"
+                    AppLanguage.MR -> "आणीबाणी — त्वरित उपचार घ्या"
+                }
             }
             return SafetyAssessment(
                 isEmergency = true,
                 matchedSignals = matched.distinct(),
-                urgencyLevel = if (isCrisis) "CRISIS — Immediate Support Available" else "EMERGENCY — Seek Immediate Care",
+                urgencyLevel = urgency,
                 guidance = guidance,
                 tier = SafetyTier.EMERGENCY,
                 categories = categories.toList(),
@@ -215,22 +244,38 @@ object SafetyEngine {
             .map { it.second }
 
         if (urgentMatches.isNotEmpty() || severity >= 7) {
-            val signals = (urgentMatches + if (severity >= 7) listOf("Elevated self-reported severity ($severity/10)") else emptyList()).distinct()
+            val signals = (urgentMatches + if (severity >= 7) listOf("Severity $severity/10") else emptyList()).distinct()
             return SafetyAssessment(
                 isEmergency = false,
                 matchedSignals = signals,
-                urgencyLevel = "Prompt Medical Review Advised",
-                guidance = "These symptoms merit timely evaluation by a qualified doctor. Educational info below is for awareness while arranging care — call 112 / 108 immediately if symptoms suddenly worsen.",
+                urgencyLevel = when (lang) {
+                    AppLanguage.EN -> "See a doctor soon"
+                    AppLanguage.HI -> "जल्द डॉक्टर को दिखाएं"
+                    AppLanguage.MR -> "लवकर डॉक्टरांना भेटा"
+                },
+                guidance = when (lang) {
+                    AppLanguage.EN -> "These symptoms are worth checking with a doctor soon. Call 112 or 108 immediately if pain or discomfort suddenly gets worse."
+                    AppLanguage.HI -> "इन लक्षणों को जल्द डॉक्टर को दिखाना सही रहेगा। अगर तकलीफ़ अचानक बढ़ जाए तो तुरंत 112 या 108 पर कॉल करें।"
+                    AppLanguage.MR -> "ही लक्षणे लवकर डॉक्टरांना दाखवणे चांगले राहील. त्रास अचानक वाढल्यास त्वरित 112 किंवा 108 वर कॉल करा."
+                },
                 tier = if (urgentMatches.isNotEmpty()) SafetyTier.URGENT_WARNING else SafetyTier.PROMPT_REVIEW,
-                recommendedHelplines = listOf("India Emergency: 112", "Ambulance: 108")
+                recommendedHelplines = listOf("112", "108")
             )
         }
 
         return SafetyAssessment(
             isEmergency = false,
             matchedSignals = emptyList(),
-            urgencyLevel = "Routine Educational Guidance",
-            guidance = "Monitor changes over time and consult a doctor if symptoms persist, worsen, or feel unusual.",
+            urgencyLevel = when (lang) {
+                AppLanguage.EN -> "General awareness"
+                AppLanguage.HI -> "सामान्य जानकारी"
+                AppLanguage.MR -> "सामान्य माहिती"
+            },
+            guidance = when (lang) {
+                AppLanguage.EN -> "Watch how you feel over the next few days. If symptoms continue or get worse, please consult a doctor."
+                AppLanguage.HI -> "अगले कुछ दिनों में लक्षणों पर ध्यान दें। यदि तकलीफ़ बनी रहे या बढ़े, तो डॉक्टर से सलाह लें।"
+                AppLanguage.MR -> "पुढील काही दिवस लक्षणांकडे लक्ष द्या. त्रास टिकून राहिल्यास किंवा वाढल्यास डॉक्टरांचा सल्ला घ्या."
+            },
             tier = SafetyTier.ROUTINE
         )
     }
@@ -244,21 +289,28 @@ object SafetyEngine {
      */
     fun validateAndSanitizeResponse(
         raw: StructuredAiResponse,
-        allowedSourceIds: Set<String>
+        allowedSourceIds: Set<String>,
+        lang: AppLanguage = AppLanguage.EN
     ): OutputValidationResult {
         val triggered = linkedSetOf<String>()
         var droppedCitations = 0
         val validOrgans = AnatomyCatalog.organs.map { it.id }.toSet()
 
+        val consultPhrase = when (lang) {
+            AppLanguage.EN -> "please consult a doctor"
+            AppLanguage.HI -> "कृपया डॉक्टर से सलाह लें"
+            AppLanguage.MR -> "कृपया डॉक्टरांचा सल्ला घ्या"
+        }
+
         fun scrubText(input: String): String {
-            var out = input.trim()
+            var out = cleanReadableHealthText(input)
             for ((regex, ruleName) in forbiddenDiagnosisRegexes) {
                 if (regex.containsMatchIn(out)) {
                     triggered.add(ruleName)
-                    out = regex.replace(out, "[please consult a qualified doctor]")
+                    out = regex.replace(out, consultPhrase)
                 }
             }
-            return out
+            return out.trim()
         }
 
         fun isVerified(id: String): Boolean {
@@ -283,7 +335,11 @@ object SafetyEngine {
                 // Never present an unsourced statement as a confirmed medical fact
                 demotedExplanations.add(
                     PossibleExplanation(
-                        title = "General context (unverified citation omitted)",
+                        title = when (lang) {
+                            AppLanguage.EN -> "General possibility"
+                            AppLanguage.HI -> "सामान्य संभावना"
+                            AppLanguage.MR -> "सामान्य शक्यता"
+                        },
                         explanation = cleanStmt,
                         sourceId = "",
                         verifiedSource = false
@@ -301,7 +357,13 @@ object SafetyEngine {
             val ok = isVerified(normId)
             if (normId.isNotBlank() && !ok) droppedCitations++
             PossibleExplanation(
-                title = title.ifBlank { "Possible factor" },
+                title = title.ifBlank {
+                    when (lang) {
+                        AppLanguage.EN -> "Possible factor"
+                        AppLanguage.HI -> "संभावित कारण"
+                        AppLanguage.MR -> "शक्य कारण"
+                    }
+                },
                 explanation = body,
                 sourceId = if (ok) normId else "",
                 verifiedSource = ok
@@ -316,16 +378,27 @@ object SafetyEngine {
 
         droppedCitations += raw.citationIds.count { it.isNotBlank() && !isVerified(it) }
 
-        val cleanUncertainty = buildString {
-            append(scrubText(raw.uncertaintyNote))
-            if (droppedCitations > 0) {
-                if (isNotEmpty()) append(" ")
-                append("Unverified reference placeholders were automatically removed for your safety.")
-            }
-        }.trim()
+        val cleanUncertainty = scrubText(raw.uncertaintyNote)
+
+        val cleanGlossary = raw.glossaryTerms.mapNotNull { item ->
+            val t = scrubText(item.term)
+            val m = scrubText(item.meaning)
+            if (t.isNotBlank() && m.isNotBlank()) SimpleTermExplanation(t, m) else null
+        }.take(6)
+
+        val defaultSummary = when (lang) {
+            AppLanguage.EN -> "Here is simple health information to help you understand this better and talk with a doctor."
+            AppLanguage.HI -> "यह जानकारी आपको विषय को आसानी से समझने और डॉक्टर से बात करने में मदद के लिए है।"
+            AppLanguage.MR -> "ही माहिती तुम्हाला हा विषय सोप्या भाषेत समजून घेण्यासाठी आणि डॉक्टरांशी बोलण्यासाठी मदत करेल."
+        }
+        val safetyBanner = when (lang) {
+            AppLanguage.EN -> "For health awareness only — not a medical diagnosis. Please consult a doctor for personal advice."
+            AppLanguage.HI -> "यह केवल स्वास्थ्य जानकारी है, निदान नहीं। व्यक्तिगत सलाह के लिए डॉक्टर से मिलें।"
+            AppLanguage.MR -> "ही फक्त आरोग्य माहिती आहे, निदान नाही. वैयक्तिक सल्ल्यासाठी डॉक्टरांना भेटा."
+        }
 
         val sanitized = StructuredAiResponse(
-            plainSummary = cleanSummary.ifBlank { "Here is verified educational health information to help you prepare for a conversation with a qualified doctor." },
+            plainSummary = cleanSummary.ifBlank { defaultSummary },
             confirmedFacts = verifiedFacts,
             possibleExplanations = verifiedExplanations,
             contextLinks = raw.contextLinks.map(::scrubText).filter { it.isNotBlank() },
@@ -335,7 +408,11 @@ object SafetyEngine {
             doctorQuestions = raw.doctorQuestions.map(::scrubText).filter { it.isNotBlank() },
             uncertaintyNote = cleanUncertainty,
             citationIds = cleanCitations,
-            safetyBannerNote = "Educational information only — never diagnoses or prescribes. Consult a qualified doctor for medical advice."
+            whenToSeeDoctor = scrubText(raw.whenToSeeDoctor),
+            learnMoreText = scrubText(raw.learnMoreText),
+            glossaryTerms = cleanGlossary,
+            followUpSuggestions = raw.followUpSuggestions.map(::scrubText).filter { it.isNotBlank() }.take(4),
+            safetyBannerNote = safetyBanner
         )
 
         return OutputValidationResult(

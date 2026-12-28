@@ -36,6 +36,7 @@ object AuthPrefs {
     private const val KEY_ONBOARDING_PREFIX = "onboarding_done_"
     private const val KEY_DARK_THEME_PREFIX = "dark_theme_"
     private const val KEY_REDUCED_MOTION_PREFIX = "reduced_motion_"
+    private const val KEY_LANGUAGE_PREFIX = "language_"
 
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -76,11 +77,19 @@ object AuthPrefs {
         prefs(context).edit().putBoolean("$KEY_REDUCED_MOTION_PREFIX$uid", enabled).apply()
     }
 
+    fun getLanguageCode(context: Context, uid: String): String =
+        prefs(context).getString("$KEY_LANGUAGE_PREFIX$uid", "EN") ?: "EN"
+
+    fun setLanguageCode(context: Context, uid: String, code: String) {
+        prefs(context).edit().putString("$KEY_LANGUAGE_PREFIX$uid", code).apply()
+    }
+
     fun clearUserPrefs(context: Context, uid: String) {
         prefs(context).edit()
             .remove("$KEY_ONBOARDING_PREFIX$uid")
             .remove("$KEY_DARK_THEME_PREFIX$uid")
             .remove("$KEY_REDUCED_MOTION_PREFIX$uid")
+            .remove("$KEY_LANGUAGE_PREFIX$uid")
             .apply()
     }
 }

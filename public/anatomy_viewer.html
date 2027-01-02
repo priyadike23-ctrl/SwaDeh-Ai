@@ -1,0 +1,1451 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<title>SwaDeh AI Interactive 3D Anatomy</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; user-select: none; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: #ECF4FC; touch-action: none;
+    font-family: system-ui, -apple-system, Roboto, sans-serif;
+  }
+  body.dark { background: #0C1320; }
+  #glCanvas { width: 100%; height: 100%; display: block; touch-action: none; }
+  #fallback2d {
+    display: none; width: 100%; height: 100%;
+    align-items: center; justify-content: center;
+    color: #175CD3; font-size: 13px; padding: 20px; text-align: center;
+  }
+  body.dark #fallback2d { color: #8AB4FF; }
+  /* Dynamic 3D-projected organ callout pill */
+  #callout {
+    position: fixed; left: 0; top: 0; pointer-events: none;
+    display: none; align-items: center; gap: 6px;
+    transform: translate(-50%, -140%);
+    background: rgba(255,255,255,0.92); color: #0F2038;
+    border: 1px solid rgba(23,92,211,0.28);
+    border-radius: 999px; padding: 4px 10px;
+    font-size: 11px; font-weight: 700; letter-spacing: 0.01em;
+    box-shadow: 0 4px 14px rgba(15,32,56,0.14);
+    white-space: nowrap; will-change: transform;
+  }
+  body.dark #callout {
+    background: rgba(17,30,48,0.92); color: #ECF3FC;
+    border-color: rgba(138,180,255,0.38);
+    box-shadow: 0 4px 16px rgba(0,0,0,0.45);
+  }
+  #calloutDot {
+    width: 7px; height: 7px; border-radius: 999px;
+    background: #1FA971; flex-shrink: 0;
+  }
+  #loading {
+    position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+    color: #175CD3; font-size: 12px; font-weight: 600; pointer-events: none;
+    transition: opacity 0.25s ease;
+  }
+  body.dark #loading { color: #8AB4FF; }
+</style>
+</head>
+<body>
+<canvas id="glCanvas"></canvas>
+<div id="callout"><span id="calloutDot"></span><span id="calloutText"></span></div>
+<div id="loading">Initializing 3D Anatomy…</div>
+<div id="fallback2d">WebGL is unavailable on this device. Use the organ selector bar below to explore anatomy.</div>
+
+<script>
+(function() {
+  "use strict";
+
+  const canvas = document.getElementById("glCanvas");
+  const calloutEl = document.getElementById("callout");
+  const calloutTextEl = document.getElementById("calloutText");
+  const loadingEl = document.getElementById("loading");
+
+  const gl = canvas.getContext("webgl", {
+    antialias: true,
+    alpha: false,
+    depth: true,
+    powerPreference: "default",
+    preserveDrawingBuffer: false,
+    failIfMajorPerformanceCaveat: false
+  }) || canvas.getContext("experimental-webgl", { antialias: false, alpha: false, depth: true });
+
+  function showFallback(msg) {
+    canvas.style.display = "none";
+    loadingEl.style.display = "none";
+    calloutEl.style.display = "none";
+    const fb = document.getElementById("fallback2d");
+    if (msg) fb.textContent = msg;
+    fb.style.display = "flex";
+  }
+
+  if (!gl) {
+    showFallback("WebGL is unavailable on this device. Use the organ selector bar below to explore anatomy.");
+    return;
+  }
+
+  let contextLost = false;
+  let disposed = false;
+  let userPaused = false;
+  let rafId = null;
+
+  canvas.addEventListener("webglcontextlost", function(e) {
+    e.preventDefault();
+    contextLost = true;
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+  }, false);
+
+  canvas.addEventListener("webglcontextrestored", function() {
+    contextLost = false;
+    if (!disposed && !userPaused && pageVisible && rafId === null) {
+      lastFrameMs = performance.now();
+      rafId = requestAnimationFrame(render);
+    }
+  }, false);
+
+  // --- Shaders ---
+  // Main PBR-inspired clinical shading with hemisphere ambient, dual specular, procedural surface texture, Fresnel glass, and pulse glow
+  const MAIN_VS = `
+    attribute vec3 aPos;
+    attribute vec3 aNorm;
+    uniform mat4 uMVP;
+    uniform mat4 uModel;
+    varying vec3 vNormal;
+    varying vec3 vWorldPos;
+    varying vec3 vLocalPos;
+    void main() {
+      vec4 wp = uModel * vec4(aPos, 1.0);
+      vWorldPos = wp.xyz;
+      vLocalPos = aPos;
+      vNormal = normalize(mat3(uModel[0].xyz, uModel[1].xyz, uModel[2].xyz) * aNorm);
+      gl_Position = uMVP * vec4(aPos, 1.0);
+    }
+  `;
+
+  const MAIN_FS = `
+    precision mediump float;
+    varying vec3 vNormal;
+    varying vec3 vWorldPos;
+    varying vec3 vLocalPos;
+    uniform vec3 uColor;
+    uniform float uAlpha;
+    uniform vec3 uCamPos;
+    uniform float uHighlight;
+    uniform float uFresnel;
+    uniform float uPulse;
+    uniform float uMatType; // 0=organ/moist, 1=bone/matte, 2=muscle/fiber, 3=brain/sulci, 4=ground
+    uniform float uDark;
+
+    void main() {
+      vec3 N = normalize(vNormal);
+      if (!gl_FrontFacing) N = -N;
+      vec3 V = normalize(uCamPos - vWorldPos);
+
+      // Subtle procedural micro-detail (no texture fetch -> super fast on mobile!)
+      vec3 baseCol = uColor;
+      float specPow = 42.0;
+      float specInt = 0.42;
+
+      if (uMatType > 3.5) {
+        // Studio pedestal subtle concentric radial grid
+        float r = length(vLocalPos.xz);
+        float ring1 = smoothstep(0.014, 0.0, abs(r - 0.52));
+        float ring2 = smoothstep(0.012, 0.0, abs(r - 0.85));
+        float fade = clamp(1.0 - r, 0.0, 1.0);
+        vec3 lineCol = mix(vec3(0.14, 0.36, 0.72), vec3(0.38, 0.62, 0.94), uDark);
+        vec3 shadowCol = mix(vec3(0.76, 0.84, 0.93), vec3(0.03, 0.05, 0.09), uDark);
+        float ao = smoothstep(0.45, 0.0, r) * 0.42;
+        vec3 col = mix(baseCol, shadowCol, ao);
+        col = mix(col, lineCol, (ring1 * 0.25 + ring2 * 0.16) * fade);
+        gl_FragColor = vec4(col, fade * (0.28 + ao * 0.85));
+        return;
+      } else if (uMatType > 2.5) {
+        // Brain cortical sulci/gyri subtle groove shading
+        float g1 = sin(vLocalPos.x * 22.0 + sin(vLocalPos.z * 16.0) * 1.6);
+        float g2 = cos(vLocalPos.y * 20.0 + sin(vLocalPos.x * 14.0) * 1.4);
+        float groove = smoothstep(-0.3, 0.85, g1 * g2);
+        baseCol *= (0.78 + 0.26 * groove);
+        specPow = 28.0;
+        specInt = 0.34;
+      } else if (uMatType > 1.5) {
+        // Muscle fine longitudinal striations
+        float fiber = 0.92 + 0.10 * sin(vLocalPos.y * 42.0 + vLocalPos.x * 18.0);
+        baseCol *= fiber;
+        specPow = 18.0;
+        specInt = 0.18;
+      } else if (uMatType > 0.5) {
+        // Bone matte ivory with subtle curvature darkening
+        float tex = 0.96 + 0.04 * sin(vLocalPos.y * 14.0 + vLocalPos.z * 12.0);
+        baseCol *= tex;
+        specPow = 16.0;
+        specInt = 0.14;
+      } else {
+        // Visceral organ soft organic subsurface wrap + moist specular sheen
+        float m = 0.96 + 0.05 * sin(vLocalPos.x * 12.0 + vLocalPos.y * 10.0) * cos(vLocalPos.z * 11.0);
+        baseCol *= m;
+      }
+
+      // Three-point clinical lighting + hemisphere ambient
+      vec3 L1 = normalize(vec3(2.4, 3.8, 3.6));   // Key light
+      vec3 L2 = normalize(vec3(-2.8, 1.4, -2.0)); // Cool rim fill
+      vec3 L3 = normalize(vec3(0.4, -1.8, 2.2));  // Bounce fill
+
+      float hemi = N.y * 0.5 + 0.5;
+      vec3 ambientSky = mix(vec3(0.92, 0.96, 1.0), vec3(0.45, 0.58, 0.78), uDark);
+      vec3 ambientGnd = mix(vec3(0.76, 0.72, 0.70), vec3(0.22, 0.24, 0.30), uDark);
+      vec3 ambient = mix(ambientGnd, ambientSky, hemi) * 0.42;
+
+      // Wrap diffuse for realistic soft tissue feel
+      float wrap = (uMatType < 0.5 || uMatType > 2.5) ? 0.28 : 0.08;
+      float diff1 = max((dot(N, L1) + wrap) / (1.0 + wrap), 0.0) * 0.68;
+      float diff2 = max(dot(N, L2), 0.0) * 0.30;
+      float diff3 = max(dot(N, L3), 0.0) * 0.18;
+
+      vec3 H1 = normalize(L1 + V);
+      vec3 H2 = normalize(L2 + V);
+      float spec = (pow(max(dot(N, H1), 0.0), specPow) * specInt) +
+                   (pow(max(dot(N, H2), 0.0), 22.0) * specInt * 0.32);
+
+      float ndotv = max(dot(N, V), 0.0);
+      float rim = pow(1.0 - ndotv, 2.5);
+
+      vec3 col = baseCol * (ambient + diff1 + diff2 + diff3) + vec3(0.98, 0.99, 1.0) * spec;
+
+      // Rim highlight tailored to studio tone
+      vec3 rimCol = mix(baseCol, mix(vec3(0.42, 0.78, 0.98), vec3(0.42, 0.92, 0.88), uDark), 0.58);
+      col += rimCol * rim * (0.18 + uFresnel * 0.62);
+
+      // Selected organ subtle breathing mint/cyan glow
+      if (uHighlight > 0.01) {
+        vec3 glow = vec3(0.16, 0.88, 0.66) * (0.55 + 0.45 * uPulse);
+        col = mix(col, glow, uHighlight * 0.26) + glow * rim * uHighlight * 0.92;
+      }
+
+      float outAlpha = uAlpha;
+      if (uFresnel > 0.5) {
+        // Silky translucent glass body silhouette so internal organs shine clearly
+        outAlpha = clamp(uAlpha * (0.20 + rim * 1.38), 0.03, 0.58);
+      }
+
+      gl_FragColor = vec4(col, outAlpha);
+    }
+  `;
+
+  // Flat-color GPU ID picking shaders (100% pixel-accurate 3D occlusion!)
+  const PICK_VS = `
+    attribute vec3 aPos;
+    uniform mat4 uMVP;
+    void main() { gl_Position = uMVP * vec4(aPos, 1.0); }
+  `;
+  const PICK_FS = `
+    precision mediump float;
+    uniform vec3 uPickColor;
+    void main() { gl_FragColor = vec4(uPickColor, 1.0); }
+  `;
+
+  function compileShader(type, src) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+      console.error("Shader error:", gl.getShaderInfoLog(s));
+    }
+    return s;
+  }
+
+  function createProgram(vsSrc, fsSrc) {
+    const vs = compileShader(gl.VERTEX_SHADER, vsSrc);
+    const fs = compileShader(gl.FRAGMENT_SHADER, fsSrc);
+    if (!vs || !fs) return null;
+    const p = gl.createProgram();
+    gl.attachShader(p, vs);
+    gl.attachShader(p, fs);
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+      console.error("Program link error:", gl.getProgramInfoLog(p));
+      return null;
+    }
+    return p;
+  }
+
+  const mainProg = createProgram(MAIN_VS, MAIN_FS);
+  const pickProg = createProgram(PICK_VS, PICK_FS);
+  if (!mainProg || !pickProg) {
+    showFallback("Unable to start the 3D shader engine on this device. Use the organ selector bar below to explore anatomy.");
+    return;
+  }
+
+  const mLoc = {
+    aPos: gl.getAttribLocation(mainProg, "aPos"),
+    aNorm: gl.getAttribLocation(mainProg, "aNorm"),
+    uMVP: gl.getUniformLocation(mainProg, "uMVP"),
+    uModel: gl.getUniformLocation(mainProg, "uModel"),
+    uColor: gl.getUniformLocation(mainProg, "uColor"),
+    uAlpha: gl.getUniformLocation(mainProg, "uAlpha"),
+    uCamPos: gl.getUniformLocation(mainProg, "uCamPos"),
+    uHighlight: gl.getUniformLocation(mainProg, "uHighlight"),
+    uFresnel: gl.getUniformLocation(mainProg, "uFresnel"),
+    uPulse: gl.getUniformLocation(mainProg, "uPulse"),
+    uMatType: gl.getUniformLocation(mainProg, "uMatType"),
+    uDark: gl.getUniformLocation(mainProg, "uDark")
+  };
+  const pLoc = {
+    aPos: gl.getAttribLocation(pickProg, "aPos"),
+    uMVP: gl.getUniformLocation(pickProg, "uMVP"),
+    uPickColor: gl.getUniformLocation(pickProg, "uPickColor")
+  };
+
+  // --- Pre-allocated Mat4 Math (zero per-frame GC!) ---
+  const tmpModel = new Float32Array(16);
+  const tmpMVP = new Float32Array(16);
+  const projMat = new Float32Array(16);
+  const viewMat = new Float32Array(16);
+  const vpMat = new Float32Array(16);
+
+  function mat4MulInto(out, a, b) {
+    for (let c = 0; c < 4; c++) {
+      const b0 = b[c*4], b1 = b[c*4+1], b2 = b[c*4+2], b3 = b[c*4+3];
+      out[c*4]   = a[0]*b0 + a[4]*b1 + a[8]*b2  + a[12]*b3;
+      out[c*4+1] = a[1]*b0 + a[5]*b1 + a[9]*b2  + a[13]*b3;
+      out[c*4+2] = a[2]*b0 + a[6]*b1 + a[10]*b2 + a[14]*b3;
+      out[c*4+3] = a[3]*b0 + a[7]*b1 + a[11]*b2 + a[15]*b3;
+    }
+  }
+  function mat4PerspectiveInto(out, fov, aspect, near, far) {
+    const f = 1.0 / Math.tan(fov * 0.5);
+    const nf = 1.0 / (near - far);
+    out.fill(0);
+    out[0] = f / aspect;
+    out[5] = f;
+    out[10] = (far + near) * nf;
+    out[11] = -1;
+    out[14] = (2 * far * near) * nf;
+  }
+  function mat4LookAtInto(out, ex, ey, ez, tx, ty, tz) {
+    let zx = ex - tx, zy = ey - ty, zz = ez - tz;
+    let len = Math.hypot(zx, zy, zz) || 1;
+    zx /= len; zy /= len; zz /= len;
+    let xx = zz, xy = 0, xz = -zx; // cross([0,1,0], z)
+    len = Math.hypot(xx, xy, xz) || 1;
+    xx /= len; xy /= len; xz /= len;
+    const yx = zy*xz - zz*xy, yy = zz*xx - zx*xz, yz = zx*xy - zy*xx;
+    out[0] = xx; out[1] = yx; out[2] = zx; out[3] = 0;
+    out[4] = xy; out[5] = yy; out[6] = zy; out[7] = 0;
+    out[8] = xz; out[9] = yz; out[10] = zz; out[11] = 0;
+    out[12] = -(xx*ex + xy*ey + xz*ez);
+    out[13] = -(yx*ex + yy*ey + yz*ez);
+    out[14] = -(zx*ex + zy*ey + zz*ez);
+    out[15] = 1;
+  }
+  function mat4ComposeInto(out, tx, ty, tz, rx, ry, rz, sx, sy, sz) {
+    const cx = Math.cos(rx), sinx = Math.sin(rx);
+    const cy = Math.cos(ry), siny = Math.sin(ry);
+    const cz = Math.cos(rz), sinz = Math.sin(rz);
+    out[0] = (cy*cz) * sx;
+    out[1] = (cx*sinz + sinx*siny*cz) * sx;
+    out[2] = (sinx*sinz - cx*siny*cz) * sx;
+    out[3] = 0;
+    out[4] = (-cy*sinz) * sy;
+    out[5] = (cx*cz - sinx*siny*sinz) * sy;
+    out[6] = (sinx*cz + cx*siny*sinz) * sy;
+    out[7] = 0;
+    out[8] = siny * sz;
+    out[9] = (-sinx*cy) * sz;
+    out[10] = (cx*cy) * sz;
+    out[11] = 0;
+    out[12] = tx; out[13] = ty; out[14] = tz; out[15] = 1;
+  }
+  function projectToScreen(vp, px, py, pz, w, h) {
+    const x = vp[0]*px + vp[4]*py + vp[8]*pz + vp[12];
+    const y = vp[1]*px + vp[5]*py + vp[9]*pz + vp[13];
+    const cw = vp[3]*px + vp[7]*py + vp[11]*pz + vp[15];
+    if (cw <= 0.01) return null;
+    return { x: (x/cw * 0.5 + 0.5) * w, y: (1 - (y/cw * 0.5 + 0.5)) * h };
+  }
+  function shortestAngleDiff(from, to) {
+    let diff = ((to - from + Math.PI) % (Math.PI * 2)) - Math.PI;
+    if (diff < -Math.PI) diff += Math.PI * 2;
+    return diff;
+  }
+
+  // --- Sculptural Procedural Geometry Builders ---
+  function createMesh(pos, norm, idx) {
+    const pb = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, pb);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(pos), gl.STATIC_DRAW);
+    const nb = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, nb);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(norm), gl.STATIC_DRAW);
+    const ib = gl.createBuffer();
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(idx), gl.STATIC_DRAW);
+    return { pb, nb, ib, count: idx.length };
+  }
+
+  function makeNormals(pos, idx, vertCount) {
+    const norm = new Float32Array(vertCount * 3);
+    for (let i = 0; i < idx.length; i += 3) {
+      const a = idx[i]*3, b = idx[i+1]*3, c = idx[i+2]*3;
+      const ux = pos[b]-pos[a], uy = pos[b+1]-pos[a+1], uz = pos[b+2]-pos[a+2];
+      const vx = pos[c]-pos[a], vy = pos[c+1]-pos[a+1], vz = pos[c+2]-pos[a+2];
+      const nx = uy*vz - uz*vy, ny = uz*vx - ux*vz, nz = ux*vy - uy*vx;
+      norm[a] += nx; norm[a+1] += ny; norm[a+2] += nz;
+      norm[b] += nx; norm[b+1] += ny; norm[b+2] += nz;
+      norm[c] += nx; norm[c+1] += ny; norm[c+2] += nz;
+    }
+    for (let i = 0; i < norm.length; i += 3) {
+      const l = Math.hypot(norm[i], norm[i+1], norm[i+2]) || 1;
+      norm[i] /= l; norm[i+1] /= l; norm[i+2] /= l;
+    }
+    return norm;
+  }
+
+  function makeSculptedSphere(lat, lon, deformFn) {
+    const pos = [], idx = [];
+    for (let i = 0; i <= lat; i++) {
+      const th = i * Math.PI / lat;
+      const s = Math.sin(th), c = Math.cos(th);
+      for (let j = 0; j <= lon; j++) {
+        const ph = j * 2 * Math.PI / lon;
+        let x = s * Math.cos(ph), y = c, z = s * Math.sin(ph);
+        if (deformFn) {
+          const d = deformFn(x, y, z);
+          x = d[0]; y = d[1]; z = d[2];
+        }
+        pos.push(x, y, z);
+      }
+    }
+    for (let i = 0; i < lat; i++) {
+      for (let j = 0; j < lon; j++) {
+        const a = i*(lon+1)+j, b = a+lon+1;
+        idx.push(a, b, a+1, b, b+1, a+1);
+      }
+    }
+    const norm = deformFn ? makeNormals(pos, idx, (lat+1)*(lon+1)) : pos;
+    return createMesh(pos, norm, idx);
+  }
+
+  // Elliptical lofted lathe profile: rings = [{y, rx, rz, cz, cap?}]
+  function makeLoft(rings, seg) {
+    const pos = [], idx = [];
+    for (let i = 0; i < rings.length; i++) {
+      const r = rings[i];
+      const cz = r.cz || 0;
+      const cx = r.cx || 0;
+      for (let j = 0; j <= seg; j++) {
+        const ph = j * 2 * Math.PI / seg;
+        const c = Math.cos(ph), s = Math.sin(ph);
+        pos.push(cx + c * r.rx, r.y, cz + s * r.rz);
+      }
+    }
+    for (let i = 0; i < rings.length - 1; i++) {
+      for (let j = 0; j < seg; j++) {
+        const a = i*(seg+1)+j, b = a+seg+1;
+        idx.push(a, b, a+1, b, b+1, a+1);
+      }
+    }
+    const norm = makeNormals(pos, idx, rings.length*(seg+1));
+    return createMesh(pos, norm, idx);
+  }
+
+  // Variable-radius organic spline tube along 3D control points
+  function sampleCatmull(pts, samples) {
+    const out = [];
+    const n = pts.length;
+    for (let s = 0; s <= samples; s++) {
+      const t = (s / samples) * (n - 1);
+      const i = Math.min(Math.floor(t), n - 2);
+      const u = t - i;
+      const p0 = pts[Math.max(0, i-1)];
+      const p1 = pts[i];
+      const p2 = pts[i+1];
+      const p3 = pts[Math.min(n-1, i+2)];
+      const u2 = u*u, u3 = u2*u;
+      const x = 0.5*((2*p1[0]) + (-p0[0]+p2[0])*u + (2*p0[0]-5*p1[0]+4*p2[0]-p3[0])*u2 + (-p0[0]+3*p1[0]-3*p2[0]+p3[0])*u3);
+      const y = 0.5*((2*p1[1]) + (-p0[1]+p2[1])*u + (2*p0[1]-5*p1[1]+4*p2[1]-p3[1])*u2 + (-p0[1]+3*p1[1]-3*p2[1]+p3[1])*u3);
+      const z = 0.5*((2*p1[2]) + (-p0[2]+p2[2])*u + (2*p0[2]-5*p1[2]+4*p2[2]-p3[2])*u2 + (-p0[2]+3*p1[2]-3*p2[2]+p3[2])*u3);
+      const r = p1[3] + (p2[3] - p1[3]) * u;
+      out.push([x, y, z, r]);
+    }
+    return out;
+  }
+
+  function makeSplineTube(ctrlPts, segLen, segRad, capEnds) {
+    const pts = sampleCatmull(ctrlPts, segLen);
+    const pos = [], idx = [];
+    const ringCount = pts.length;
+    let prevUp = [0, 0, 1];
+
+    for (let i = 0; i < ringCount; i++) {
+      const p = pts[i];
+      const pNext = pts[Math.min(ringCount - 1, i + 1)];
+      const pPrev = pts[Math.max(0, i - 1)];
+      let tx = pNext[0] - pPrev[0], ty = pNext[1] - pPrev[1], tz = pNext[2] - pPrev[2];
+      let tl = Math.hypot(tx, ty, tz) || 1;
+      tx /= tl; ty /= tl; tz /= tl;
+
+      // Parallel transport-style frame to prevent twisting
+      let nx = prevUp[1]*tz - prevUp[2]*ty;
+      let ny = prevUp[2]*tx - prevUp[0]*tz;
+      let nz = prevUp[0]*ty - prevUp[1]*tx;
+      let nl = Math.hypot(nx, ny, nz);
+      if (nl < 0.001) {
+        nx = 1; ny = 0; nz = 0;
+        nl = 1;
+      } else { nx /= nl; ny /= nl; nz /= nl; }
+      const bx = ty*nz - tz*ny, by = tz*nx - tx*nz, bz = tx*ny - ty*nx;
+      prevUp = [bx, by, bz];
+
+      let rad = p[3];
+      if (capEnds && (i === 0 || i === ringCount - 1)) rad *= 0.12;
+      for (let j = 0; j <= segRad; j++) {
+        const ph = j * 2 * Math.PI / segRad;
+        const c = Math.cos(ph), s = Math.sin(ph);
+        pos.push(p[0] + (nx*c + bx*s)*rad, p[1] + (ny*c + by*s)*rad, p[2] + (nz*c + bz*s)*rad);
+      }
+    }
+    for (let i = 0; i < ringCount - 1; i++) {
+      for (let j = 0; j < segRad; j++) {
+        const a = i*(segRad+1)+j, b = a+segRad+1;
+        idx.push(a, b, a+1, b, b+1, a+1);
+      }
+    }
+    const norm = makeNormals(pos, idx, ringCount*(segRad+1));
+    return createMesh(pos, norm, idx);
+  }
+
+  function makeDisc(radius, seg) {
+    const pos = [0, 0, 0], norm = [0, 1, 0], idx = [];
+    for (let j = 0; j <= seg; j++) {
+      const ph = j * 2 * Math.PI / seg;
+      pos.push(Math.cos(ph)*radius, 0, Math.sin(ph)*radius);
+      norm.push(0, 1, 0);
+    }
+    for (let j = 1; j <= seg; j++) idx.push(0, j+1, j);
+    return createMesh(pos, norm, idx);
+  }
+
+  function makeCylinder(seg) {
+    const pos = [], norm = [], idx = [];
+    for (let i = 0; i <= 1; i++) {
+      const y = i === 0 ? -0.5 : 0.5;
+      for (let j = 0; j <= seg; j++) {
+        const ph = j * 2 * Math.PI / seg;
+        const c = Math.cos(ph), s = Math.sin(ph);
+        pos.push(c, y, s); norm.push(c, 0, s);
+      }
+    }
+    for (let j = 0; j < seg; j++) {
+      const a = j, b = seg+1+j;
+      idx.push(a, a+1, b, b, a+1, b+1);
+    }
+    return createMesh(pos, norm, idx);
+  }
+
+  // --- Shared Primitives + Sculpted Anatomical Meshes ---
+  const sphereHi = makeSculptedSphere(18, 22);
+  const sphereLo = makeSculptedSphere(10, 12);
+  const cylMesh = makeCylinder(12);
+  const discMesh = makeDisc(1.0, 32);
+
+  // Continuous sculpted human torso skin shell (head -> neck -> chest -> waist -> hips)
+  const torsoSkinMesh = makeLoft([
+    { y: -0.06, rx: 0.04, rz: 0.04, cz: 0.0 },
+    { y: 0.00,  rx: 0.28, rz: 0.175, cz: -0.01 }, // Pelvis base
+    { y: 0.12,  rx: 0.315, rz: 0.195, cz: -0.01 }, // Hips
+    { y: 0.28,  rx: 0.275, rz: 0.175, cz: 0.01 },  // Lower waist
+    { y: 0.45,  rx: 0.268, rz: 0.178, cz: 0.015 }, // Waist taper
+    { y: 0.65,  rx: 0.31,  rz: 0.205, cz: 0.015 }, // Lower ribcage
+    { y: 0.86,  rx: 0.365, rz: 0.222, cz: 0.01 },  // Chest
+    { y: 1.03,  rx: 0.39,  rz: 0.195, cz: -0.01 }, // Broad shoulders
+    { y: 1.13,  rx: 0.24,  rz: 0.145, cz: -0.01 }, // Trapezius slope
+    { y: 1.19,  rx: 0.115, rz: 0.105, cz: 0.0 },   // Neck base
+    { y: 1.35,  rx: 0.102, rz: 0.102, cz: 0.01 },  // Neck top
+    { y: 1.40,  rx: 0.03,  rz: 0.03,  cz: 0.0 }
+  ], 24);
+
+  // Sculpted human head (cranium + chin/jawline)
+  const headSkinMesh = makeSculptedSphere(18, 22, (x, y, z) => {
+    let sx = 0.172, sy = 0.225, sz = 0.195;
+    if (y < -0.15) {
+      const k = Math.min(1, (-0.15 - y) / 0.85);
+      sx *= (1.0 - k * 0.32); // Taper jaw
+      if (z > 0) z += k * 0.12; // Chin projection
+    }
+    if (y > 0.2 && z < 0) sz *= 1.06; // Occipital curve
+    return [x * sx, y * sy, z * sz];
+  });
+
+  // Sculpted brain hemisphere (authentic curved lobes + subtle fold displacement)
+  const brainHemiMesh = makeSculptedSphere(20, 24, (x, y, z) => {
+    let rx = 0.068, ry = 0.095, rz = 0.118;
+    // Slight inward flat medial wall
+    if (x < 0) rx *= 0.62;
+    // Temporal lobe protrusion lower side
+    if (y < 0.05 && y > -0.6 && z > -0.35 && z < 0.45 && x > 0.25) {
+      rx *= 1.18;
+    }
+    // Slight frontal-occipital curve
+    const fold = 1.0 + 0.035 * Math.sin(z * 14.0 + y * 9.0) * Math.cos(x * 11.0);
+    return [x * rx * fold, y * ry * fold, z * rz * fold];
+  });
+
+  // Sculpted asymmetric heart (apex pointing down-left-forward)
+  const heartMesh = makeSculptedSphere(18, 22, (x, y, z) => {
+    let rx = 0.088, ry = 0.112, rz = 0.085;
+    if (y < 0) {
+      const t = -y;
+      rx *= (1.0 - t * 0.38);
+      rz *= (1.0 - t * 0.34);
+      x += t * 0.032; // Apex tilts left (patient's left = +X)
+      z += t * 0.018;
+    } else {
+      rx *= (1.0 - y * 0.12);
+    }
+    // Subtle ventricular furrow
+    const furrow = 1.0 - 0.06 * Math.exp(-Math.pow((x - 0.01) * 14.0, 2));
+    return [x * rx * furrow, y * ry, z * rz * furrow];
+  });
+
+  // Right lung (3-lobed slightly wider/shorter)
+  const rightLungMesh = makeSculptedSphere(18, 20, (x, y, z) => {
+    let rx = 0.115, ry = 0.205, rz = 0.118;
+    if (y > 0) { const t = y; rx *= (1.0 - t * 0.42); rz *= (1.0 - t * 0.35); }
+    if (y < -0.55) { ry *= 0.90; } // Diaphragmatic concavity
+    if (x > 0.2) rx *= 0.72; // Flat mediastinal face
+    return [x * rx, y * ry, z * rz];
+  });
+
+  // Left lung (2-lobed with authentic cardiac notch!)
+  const leftLungMesh = makeSculptedSphere(18, 20, (x, y, z) => {
+    let rx = 0.112, ry = 0.208, rz = 0.115;
+    if (y > 0) { const t = y; rx *= (1.0 - t * 0.42); rz *= (1.0 - t * 0.35); }
+    if (x < -0.15 && y < 0.15 && y > -0.68 && z > -0.25) {
+      // Cardiac notch carving room for the heart
+      rx *= 0.62;
+    }
+    return [x * rx, y * ry, z * rz];
+  });
+
+  // Wedge-shaped asymmetric liver
+  const liverMesh = makeSculptedSphere(16, 20, (x, y, z) => {
+    let rx = 0.178, ry = 0.095, rz = 0.105;
+    if (x > 0) {
+      // Taper cleanly across left lobe
+      const t = Math.min(1, x);
+      ry *= (1.0 - t * 0.48);
+      rz *= (1.0 - t * 0.32);
+    }
+    if (y < 0 && x < 0.1) y *= 0.72; // Concave underside
+    return [x * rx, y * ry, z * rz];
+  });
+
+  // J-shaped curved stomach via spline tube
+  const stomachMesh = makeSplineTube([
+    [0.01,  0.69, 0.01, 0.016], // Cardia entry
+    [0.08,  0.66, 0.03, 0.062], // Fundus pouch
+    [0.125, 0.56, 0.06, 0.072], // Body
+    [0.085, 0.47, 0.06, 0.056], // Antrum curve
+    [0.01,  0.46, 0.04, 0.032], // Pylorus
+    [-0.04, 0.48, 0.02, 0.020]  // Duodenum start
+  ], 18, 12, true);
+
+  // Coiled small intestine loops via spline
+  const smallIntestineMesh = makeSplineTube([
+    [-0.02, 0.34, 0.055, 0.024],
+    [0.085, 0.33, 0.065, 0.024],
+    [0.095, 0.28, 0.055, 0.024],
+    [-0.09, 0.27, 0.068, 0.024],
+    [-0.09, 0.22, 0.055, 0.024],
+    [0.09,  0.21, 0.068, 0.024],
+    [0.085, 0.16, 0.055, 0.024],
+    [-0.08, 0.15, 0.062, 0.024],
+    [0.03,  0.11, 0.050, 0.023]
+  ], 44, 8, true);
+
+  // Large intestine / colon frame (ascending -> transverse -> descending -> sigmoid -> rectum)
+  const colonMesh = makeSplineTube([
+    [-0.145, 0.13, 0.045, 0.034], // Cecum
+    [-0.158, 0.25, 0.045, 0.033], // Ascending
+    [-0.152, 0.38, 0.055, 0.033], // Hepatic flexure
+    [-0.04,  0.40, 0.068, 0.032], // Transverse
+    [0.08,   0.40, 0.068, 0.032],
+    [0.152,  0.38, 0.052, 0.033], // Splenic flexure
+    [0.158,  0.24, 0.040, 0.033], // Descending
+    [0.13,   0.13, 0.035, 0.030], // Sigmoid
+    [0.02,   0.09, 0.005, 0.026],
+    [0.0,    0.02, -0.025, 0.022] // Rectum
+  ], 38, 9, true);
+
+  // Pancreas (tapered retroperitoneal gland)
+  const pancreasMesh = makeSplineTube([
+    [-0.075, 0.455, 0.015, 0.034], // Head
+    [0.0,    0.470, 0.010, 0.028], // Body
+    [0.095,  0.488, -0.005, 0.022],
+    [0.155,  0.505, -0.015, 0.015] // Tail
+  ], 14, 10, true);
+
+  // Bean-shaped kidney
+  const kidneyMesh = makeSculptedSphere(14, 16, (x, y, z) => {
+    let rx = 0.050, ry = 0.088, rz = 0.042;
+    // Indent medial hilum
+    if (x < -0.15 && Math.abs(y) < 0.45) {
+      x *= 0.52;
+    }
+    return [x * rx, y * ry, z * rz];
+  });
+
+  // Curved aortic arch + descending aorta
+  const aortaMesh = makeSplineTube([
+    [0.028, 0.87, 0.055, 0.020],
+    [0.025, 0.99, 0.052, 0.020],
+    [0.005, 1.035, 0.030, 0.019],
+    [-0.018, 0.995, -0.005, 0.019],
+    [-0.016, 0.72, -0.018, 0.018],
+    [-0.012, 0.35, -0.012, 0.016],
+    [-0.010, 0.09, -0.008, 0.015]
+  ], 24, 9, true);
+
+  // Swept bilateral anatomical rib curve
+  const ribPairMesh = makeSplineTube([
+    [0.0,  0.00, -0.115, 0.011],
+    [0.11, -0.01, -0.118, 0.012],
+    [0.21, -0.03, -0.04, 0.012],
+    [0.215, -0.055, 0.075, 0.011],
+    [0.145, -0.068, 0.165, 0.010],
+    [0.032, -0.062, 0.175, 0.009]
+  ], 18, 7, true);
+
+  // Diaphragm dome
+  const diaphragmMesh = makeSculptedSphere(12, 18, (x, y, z) => {
+    if (y < -0.1) y = -0.1;
+    return [x * 0.25, y * 0.08, z * 0.15];
+  });
+
+  // Limb sculpted meshes
+  const armMesh = makeLoft([
+    { y: -0.26, rx: 0.056, rz: 0.056 },
+    { y: -0.10, rx: 0.065, rz: 0.065 },
+    { y: 0.14,  rx: 0.078, rz: 0.078 },
+    { y: 0.26,  rx: 0.088, rz: 0.088 }
+  ], 12);
+  const forearmMesh = makeLoft([
+    { y: -0.25, rx: 0.038, rz: 0.038 },
+    { y: 0.02,  rx: 0.050, rz: 0.050 },
+    { y: 0.22,  rx: 0.058, rz: 0.058 }
+  ], 12);
+  const thighMesh = makeLoft([
+    { y: -0.40, rx: 0.082, rz: 0.082 },
+    { y: -0.10, rx: 0.108, rz: 0.112 },
+    { y: 0.28,  rx: 0.132, rz: 0.138 },
+    { y: 0.40,  rx: 0.125, rz: 0.130 }
+  ], 14);
+  const calfMesh = makeLoft([
+    { y: -0.36, rx: 0.052, rz: 0.055 },
+    { y: -0.10, rx: 0.068, rz: 0.072 },
+    { y: 0.14,  rx: 0.086, rz: 0.094 },
+    { y: 0.34,  rx: 0.078, rz: 0.080 }
+  ], 14);
+
+  // --- Scene Graph & Organ Pick Color ID Registry ---
+  const VALID_ORGANS = ["brain", "thyroid", "heart", "lungs", "liver", "stomach", "pancreas", "kidneys", "intestines", "bladder"];
+  const organLabels = {
+    brain: "Brain", thyroid: "Thyroid", heart: "Heart", lungs: "Lungs",
+    liver: "Liver", stomach: "Stomach", pancreas: "Pancreas",
+    kidneys: "Kidneys", intestines: "Intestines", bladder: "Bladder"
+  };
+  const organPickColor = {};
+  const pickIndexToOrgan = {};
+  VALID_ORGANS.forEach((id, i) => {
+    const code = (i + 1) * 24; // High separation (24..240) prevents rounding errors
+    organPickColor[id] = [code / 255.0, 0.0, 0.0];
+    pickIndexToOrgan[code] = id;
+  });
+
+  const parts = [];
+  let needsSort = true;
+  function add(opts) {
+    parts.push({
+      mesh: opts.mesh || sphereLo,
+      layer: opts.layer,
+      organId: opts.organId || null,
+      pos: opts.pos || [0,0,0],
+      rot: opts.rot || [0,0,0],
+      scale: opts.scale || [1,1,1],
+      color: opts.color || [0.7,0.8,0.85],
+      alpha: opts.alpha !== undefined ? opts.alpha : 1.0,
+      fresnel: opts.fresnel || 0.0,
+      matType: opts.matType !== undefined ? opts.matType : 0.0,
+      anim: opts.anim || null
+    });
+  }
+
+  // Natural clinical colors
+  const C = {
+    skin: [0.64, 0.82, 0.96],
+    muscle: [0.68, 0.27, 0.29],
+    bone: [0.92, 0.90, 0.84],
+    disc: [0.72, 0.80, 0.86],
+    nerve: [0.96, 0.80, 0.28],
+    brain: [0.90, 0.70, 0.74],
+    artery: [0.85, 0.16, 0.20],
+    vein: [0.16, 0.42, 0.82],
+    heart: [0.76, 0.14, 0.21],
+    lung: [0.86, 0.56, 0.59],
+    trachea: [0.70, 0.84, 0.88],
+    diaphragm: [0.74, 0.38, 0.38],
+    liver: [0.54, 0.22, 0.16],
+    gallbladder: [0.22, 0.58, 0.36],
+    stomach: [0.86, 0.56, 0.38],
+    pancreas: [0.92, 0.77, 0.38],
+    intestine: [0.84, 0.54, 0.46],
+    colon: [0.68, 0.35, 0.31],
+    kidney: [0.56, 0.20, 0.24],
+    adrenal: [0.90, 0.75, 0.35],
+    thyroid: [0.32, 0.74, 0.78],
+    bladder: [0.86, 0.72, 0.42],
+    ureter: [0.88, 0.82, 0.62]
+  };
+
+  // Studio pedestal ground shadow/grid
+  add({ layer: "ground", mesh: discMesh, pos: [0, -1.67, 0], scale: [1.05, 1, 1.05], color: [0.84, 0.90, 0.96], alpha: 1.0, matType: 4.0 });
+
+  // 1. EXTERNAL BODY & SKIN (Silky Fresnel glass shell)
+  add({ layer: "skin", mesh: torsoSkinMesh, pos: [0, 0, 0], color: C.skin, alpha: 0.34, fresnel: 1.0 });
+  add({ layer: "skin", mesh: headSkinMesh, pos: [0, 1.56, 0.005], color: C.skin, alpha: 0.32, fresnel: 1.0 });
+  for (const s of [-1, 1]) {
+    add({ layer: "skin", mesh: sphereLo, pos: [s*0.39, 1.00, 0], scale: [0.11, 0.12, 0.11], color: C.skin, alpha: 0.30, fresnel: 1.0 });
+    add({ layer: "skin", mesh: armMesh, pos: [s*0.445, 0.71, 0.01], rot: [0, 0, s*0.14], color: C.skin, alpha: 0.29, fresnel: 1.0 });
+    add({ layer: "skin", mesh: forearmMesh, pos: [s*0.515, 0.24, 0.04], rot: [0.06, 0, s*0.13], color: C.skin, alpha: 0.29, fresnel: 1.0 });
+    add({ layer: "skin", mesh: sphereLo, pos: [s*0.555, -0.05, 0.06], scale: [0.048, 0.095, 0.028], color: C.skin, alpha: 0.28, fresnel: 1.0 });
+    add({ layer: "skin", mesh: thighMesh, pos: [s*0.165, -0.45, 0], rot: [0, 0, s*-0.03], color: C.skin, alpha: 0.28, fresnel: 1.0 });
+    add({ layer: "skin", mesh: sphereLo, pos: [s*0.155, -0.87, 0.02], scale: [0.088, 0.095, 0.088], color: C.skin, alpha: 0.28, fresnel: 1.0 });
+    add({ layer: "skin", mesh: calfMesh, pos: [s*0.155, -1.24, -0.01], color: C.skin, alpha: 0.28, fresnel: 1.0 });
+    add({ layer: "skin", mesh: sphereLo, pos: [s*0.155, -1.62, 0.08], scale: [0.078, 0.052, 0.148], color: C.skin, alpha: 0.27, fresnel: 1.0 });
+  }
+
+  // 2. MUSCULAR SYSTEM (Sculpted bilateral anatomy)
+  for (const s of [-1, 1]) {
+    add({ layer: "muscular", mesh: sphereLo, pos: [s*0.055, 1.24, 0.045], rot: [0.1, 0, s*-0.35], scale: [0.028, 0.13, 0.028], color: C.muscle, alpha: 0.72, matType: 2.0 }); // SCM
+    add({ layer: "muscular", mesh: sphereHi, pos: [s*0.15, 0.90, 0.148], rot: [0, s*-0.22, s*0.08], scale: [0.145, 0.098, 0.056], color: C.muscle, alpha: 0.76, matType: 2.0 }); // Pectorals
+    add({ layer: "muscular", mesh: sphereHi, pos: [s*0.37, 0.99, 0.0], rot: [0, 0, s*-0.24], scale: [0.096, 0.118, 0.096], color: C.muscle, alpha: 0.76, matType: 2.0 }); // Deltoids
+    add({ layer: "muscular", mesh: sphereLo, pos: [s*0.44, 0.71, 0.032], rot: [0, 0, s*0.14], scale: [0.058, 0.185, 0.062], color: C.muscle, alpha: 0.74, matType: 2.0 }); // Biceps
+    add({ layer: "muscular", mesh: sphereLo, pos: [s*0.51, 0.28, 0.042], rot: [0, 0, s*0.13], scale: [0.046, 0.17, 0.048], color: C.muscle, alpha: 0.72, matType: 2.0 }); // Forearms
+    add({ layer: "muscular", mesh: sphereHi, pos: [s*0.15, 0.85, -0.145], rot: [0, s*0.18, s*-0.22], scale: [0.125, 0.18, 0.052], color: C.muscle, alpha: 0.74, matType: 2.0 }); // Lats/traps
+    for (let r = 0; r < 3; r++) {
+      add({ layer: "muscular", mesh: sphereLo, pos: [s*0.062, 0.64 - r*0.132, 0.168], scale: [0.056, 0.058, 0.028], color: C.muscle, alpha: 0.70, matType: 2.0 }); // Rectus abs
+    }
+    add({ layer: "muscular", mesh: sphereLo, pos: [s*0.195, 0.44, 0.065], rot: [0, s*-0.45, s*0.08], scale: [0.065, 0.18, 0.052], color: C.muscle, alpha: 0.68, matType: 2.0 }); // Obliques
+    add({ layer: "muscular", mesh: sphereHi, pos: [s*0.168, -0.45, 0.052], scale: [0.095, 0.30, 0.085], color: C.muscle, alpha: 0.74, matType: 2.0 }); // Quads
+    add({ layer: "muscular", mesh: sphereLo, pos: [s*0.155, -1.16, -0.042], scale: [0.070, 0.23, 0.078], color: C.muscle, alpha: 0.74, matType: 2.0 }); // Calves
+  }
+
+  // 3. SKELETAL SYSTEM (Articulated S-spine, curved 3D ribs, skull, clavicles, pelvis, limb bones)
+  add({ layer: "skeletal", mesh: sphereHi, pos: [0, 1.59, -0.01], scale: [0.152, 0.172, 0.172], color: C.bone, alpha: 0.90, matType: 1.0 }); // Cranium
+  add({ layer: "skeletal", mesh: sphereLo, pos: [0, 1.43, 0.055], scale: [0.088, 0.072, 0.088], color: C.bone, alpha: 0.90, matType: 1.0 }); // Mandible/face
+  // 18-segment S-curved spine + intervertebral discs
+  for (let i = 0; i < 18; i++) {
+    const y = 1.32 - i * 0.072;
+    const zCurve = Math.sin(i * 0.38) * 0.028 - 0.115;
+    add({ layer: "skeletal", mesh: sphereLo, pos: [0, y, zCurve], scale: [0.044, 0.024, 0.040], color: C.bone, alpha: 0.92, matType: 1.0 });
+    if (i < 17) {
+      add({ layer: "skeletal", mesh: sphereLo, pos: [0, y - 0.036, zCurve], scale: [0.036, 0.010, 0.034], color: C.disc, alpha: 0.85, matType: 1.0 });
+    }
+  }
+  // Sternum & manubrium
+  add({ layer: "skeletal", mesh: cylMesh, pos: [0, 0.86, 0.176], scale: [0.032, 0.34, 0.016], color: C.bone, alpha: 0.92, matType: 1.0 });
+  add({ layer: "skeletal", mesh: sphereLo, pos: [0, 1.03, 0.168], scale: [0.052, 0.042, 0.018], color: C.bone, alpha: 0.92, matType: 1.0 });
+  // Curved bilateral ribs (8 pairs sweeping naturally from spine to sternum)
+  for (let r = 0; r < 8; r++) {
+    const ry = 1.03 - r * 0.068;
+    const scaleX = 0.82 + Math.sin((r / 7) * Math.PI) * 0.28;
+    const scaleZ = 0.86 + Math.sin((r / 7) * Math.PI) * 0.16;
+    for (const s of [-1, 1]) {
+      add({
+        layer: "skeletal", mesh: ribPairMesh,
+        pos: [0, ry, 0.0],
+        scale: [s * scaleX, 1.0, scaleZ],
+        color: C.bone, alpha: 0.82, matType: 1.0
+      });
+    }
+  }
+  // Clavicles, scapulae, pelvis wings
+  for (const s of [-1, 1]) {
+    add({ layer: "skeletal", mesh: cylMesh, pos: [s*0.18, 1.08, 0.115], rot: [0, s*-0.24, Math.PI/2 + s*-0.08], scale: [0.018, 0.32, 0.018], color: C.bone, alpha: 0.92, matType: 1.0 });
+    add({ layer: "skeletal", mesh: sphereLo, pos: [s*0.18, 0.92, -0.135], rot: [0.1, s*0.2, s*-0.18], scale: [0.092, 0.125, 0.020], color: C.bone, alpha: 0.86, matType: 1.0 }); // Scapula
+    add({ layer: "skeletal", mesh: sphereLo, pos: [s*0.16, 0.09, -0.02], rot: [0, s*-0.25, s*0.28], scale: [0.145, 0.128, 0.105], color: C.bone, alpha: 0.88, matType: 1.0 }); // Iliac wing
+    // Limb bones
+    add({ layer: "skeletal", mesh: cylMesh, pos: [s*0.425, 0.72, 0], rot: [0, 0, s*0.14], scale: [0.024, 0.48, 0.024], color: C.bone, alpha: 0.92, matType: 1.0 });
+    add({ layer: "skeletal", mesh: cylMesh, pos: [s*0.50, 0.25, 0.03], rot: [0.05, 0, s*0.13], scale: [0.016, 0.43, 0.016], color: C.bone, alpha: 0.92, matType: 1.0 });
+    add({ layer: "skeletal", mesh: cylMesh, pos: [s*0.165, -0.45, 0], rot: [0, 0, s*-0.03], scale: [0.035, 0.76, 0.035], color: C.bone, alpha: 0.92, matType: 1.0 });
+    add({ layer: "skeletal", mesh: sphereLo, pos: [s*0.155, -0.87, 0.06], scale: [0.034, 0.036, 0.020], color: C.bone, alpha: 0.92, matType: 1.0 }); // Patella
+    add({ layer: "skeletal", mesh: cylMesh, pos: [s*0.155, -1.24, 0], scale: [0.028, 0.68, 0.028], color: C.bone, alpha: 0.92, matType: 1.0 });
+  }
+
+  // 4. NERVOUS SYSTEM + SELECTABLE BRAIN
+  add({ layer: "nervous", organId: "brain", mesh: brainHemiMesh, pos: [-0.044, 1.615, -0.005], scale: [-1, 1, 1], color: C.brain, alpha: 1.0, matType: 3.0 });
+  add({ layer: "nervous", organId: "brain", mesh: brainHemiMesh, pos: [0.044, 1.615, -0.005], scale: [1, 1, 1], color: C.brain, alpha: 1.0, matType: 3.0 });
+  add({ layer: "nervous", organId: "brain", mesh: sphereLo, pos: [0, 1.495, -0.088], scale: [0.082, 0.048, 0.056], color: [0.80, 0.56, 0.62], alpha: 1.0, matType: 3.0 }); // Cerebellum
+  add({ layer: "nervous", organId: "brain", mesh: cylMesh, pos: [0, 1.43, -0.045], rot: [0.18, 0, 0], scale: [0.026, 0.14, 0.026], color: [0.90, 0.78, 0.72], alpha: 1.0 }); // Brainstem
+  add({ layer: "nervous", mesh: cylMesh, pos: [0, 0.72, -0.085], scale: [0.016, 1.38, 0.016], color: C.nerve, alpha: 0.94 }); // Spinal cord
+  for (const s of [-1, 1]) {
+    add({ layer: "nervous", mesh: cylMesh, pos: [s*0.24, 0.96, -0.03], rot: [0, 0, s*-1.18], scale: [0.008, 0.38, 0.008], color: C.nerve, alpha: 0.88 });
+    add({ layer: "nervous", mesh: cylMesh, pos: [s*0.44, 0.52, 0.01], rot: [0, 0, s*0.14], scale: [0.007, 0.58, 0.007], color: C.nerve, alpha: 0.82 });
+    add({ layer: "nervous", mesh: cylMesh, pos: [s*0.15, -0.35, -0.04], rot: [0, 0, s*-0.04], scale: [0.008, 0.90, 0.008], color: C.nerve, alpha: 0.82 });
+  }
+
+  // 5. CIRCULATORY SYSTEM + SELECTABLE HEART
+  add({ layer: "circulatory", organId: "heart", mesh: heartMesh, pos: [0.048, 0.815, 0.068], rot: [0.10, 0.22, -0.32], color: C.heart, alpha: 1.0, anim: "beat" });
+  add({ layer: "circulatory", mesh: aortaMesh, pos: [0, 0, 0], color: C.artery, alpha: 0.96, anim: "none" });
+  // Superior & Inferior Vena Cava
+  add({ layer: "circulatory", mesh: cylMesh, pos: [-0.045, 0.92, 0.028], scale: [0.018, 0.32, 0.018], color: C.vein, alpha: 0.92 });
+  add({ layer: "circulatory", mesh: cylMesh, pos: [-0.042, 0.44, -0.006], scale: [0.019, 0.68, 0.019], color: C.vein, alpha: 0.90 });
+  // Pulmonary trunk
+  add({ layer: "circulatory", mesh: cylMesh, pos: [0.01, 0.90, 0.055], rot: [0, 0, 0.92], scale: [0.016, 0.14, 0.016], color: C.vein, alpha: 0.92 });
+  for (const s of [-1, 1]) {
+    // Carotid / jugular neck vessels
+    add({ layer: "circulatory", mesh: cylMesh, pos: [s*0.042, 1.24, 0.02], scale: [0.011, 0.42, 0.011], color: s < 0 ? C.artery : C.vein, alpha: 0.92 });
+    // Subclavian / brachial
+    add({ layer: "circulatory", mesh: cylMesh, pos: [s*0.26, 0.96, 0.02], rot: [0, 0, s*-1.22], scale: [0.010, 0.34, 0.010], color: C.artery, alpha: 0.88 });
+    // Iliac / femoral arteries & veins
+    add({ layer: "circulatory", mesh: cylMesh, pos: [s*0.135, -0.32, 0.032], rot: [0, 0, s*-0.07], scale: [0.014, 0.82, 0.014], color: C.artery, alpha: 0.88 });
+    add({ layer: "circulatory", mesh: cylMesh, pos: [s*0.108, -0.32, 0.020], rot: [0, 0, s*-0.07], scale: [0.013, 0.82, 0.013], color: C.vein, alpha: 0.84 });
+  }
+
+  // 6. RESPIRATORY SYSTEM + SELECTABLE LUNGS
+  add({ layer: "respiratory", organId: "lungs", mesh: cylMesh, pos: [0, 1.15, 0.032], scale: [0.028, 0.34, 0.028], color: C.trachea, alpha: 0.96 });
+  // Tracheal rings
+  for (let i = 0; i < 6; i++) {
+    add({ layer: "respiratory", organId: "lungs", mesh: sphereLo, pos: [0, 1.04 + i*0.042, 0.032], scale: [0.032, 0.008, 0.032], color: C.bone, alpha: 0.72, matType: 1.0 });
+  }
+  add({ layer: "respiratory", organId: "lungs", mesh: rightLungMesh, pos: [-0.155, 0.845, 0.022], rot: [0, 0.08, 0.06], color: C.lung, alpha: 0.88, anim: "breathe" });
+  add({ layer: "respiratory", organId: "lungs", mesh: leftLungMesh,  pos: [0.162, 0.845, 0.022], rot: [0, -0.08, -0.06], color: C.lung, alpha: 0.88, anim: "breathe" });
+  add({ layer: "respiratory", mesh: diaphragmMesh, pos: [0, 0.655, 0.02], color: C.diaphragm, alpha: 0.76, anim: "breathe", matType: 2.0 });
+
+  // 7. DIGESTIVE SYSTEM + SELECTABLE ORGANS
+  add({ layer: "digestive", mesh: cylMesh, pos: [-0.01, 0.96, -0.018], scale: [0.016, 0.48, 0.016], color: C.stomach, alpha: 0.86 }); // Esophagus
+  // Liver + gallbladder tucked beneath
+  add({ layer: "digestive", organId: "liver", mesh: liverMesh, pos: [-0.085, 0.565, 0.055], rot: [0.04, 0.08, -0.10], color: C.liver, alpha: 1.0 });
+  add({ layer: "digestive", organId: "liver", mesh: sphereLo, pos: [-0.095, 0.485, 0.085], scale: [0.026, 0.038, 0.024], color: C.gallbladder, alpha: 0.98 });
+  // J-shaped stomach
+  add({ layer: "digestive", organId: "stomach", mesh: stomachMesh, pos: [0, 0, 0], color: C.stomach, alpha: 1.0 });
+  // Pancreas
+  add({ layer: "digestive", organId: "pancreas", mesh: pancreasMesh, pos: [0, 0, 0], color: C.pancreas, alpha: 1.0 });
+  // Small & Large Intestines
+  add({ layer: "digestive", organId: "intestines", mesh: smallIntestineMesh, pos: [0, 0, 0], color: C.intestine, alpha: 1.0 });
+  add({ layer: "digestive", organId: "intestines", mesh: colonMesh, pos: [0, 0, 0], color: C.colon, alpha: 0.96 });
+
+  // 8. MAJOR INTERNAL ORGANS (Thyroid, Kidneys + Adrenals + Ureters, Bladder)
+  add({ layer: "organs", organId: "thyroid", mesh: sphereLo, pos: [-0.034, 1.24, 0.068], rot: [0, 0, 0.14], scale: [0.032, 0.046, 0.026], color: C.thyroid, alpha: 1.0 });
+  add({ layer: "organs", organId: "thyroid", mesh: sphereLo, pos: [0.034, 1.24, 0.068], rot: [0, 0, -0.14], scale: [0.032, 0.046, 0.026], color: C.thyroid, alpha: 1.0 });
+  add({ layer: "organs", organId: "thyroid", mesh: sphereLo, pos: [0, 1.225, 0.072], scale: [0.036, 0.015, 0.016], color: C.thyroid, alpha: 1.0 }); // Isthmus
+
+  // Right kidney slightly lower than left kidney (anatomically accurate!)
+  add({ layer: "organs", organId: "kidneys", mesh: kidneyMesh, pos: [-0.105, 0.415, -0.055], rot: [0, 0, 0.14], scale: [-1, 1, 1], color: C.kidney, alpha: 1.0 });
+  add({ layer: "organs", organId: "kidneys", mesh: kidneyMesh, pos: [0.105, 0.455, -0.055], rot: [0, 0, -0.14], scale: [1, 1, 1], color: C.kidney, alpha: 1.0 });
+  // Adrenal gland caps
+  add({ layer: "organs", organId: "kidneys", mesh: sphereLo, pos: [-0.095, 0.505, -0.052], scale: [0.026, 0.018, 0.022], color: C.adrenal, alpha: 1.0 });
+  add({ layer: "organs", organId: "kidneys", mesh: sphereLo, pos: [0.095, 0.542, -0.052], scale: [0.026, 0.018, 0.022], color: C.adrenal, alpha: 1.0 });
+  // Ureters descending to bladder
+  add({ layer: "organs", organId: "kidneys", mesh: cylMesh, pos: [-0.068, 0.22, -0.005], rot: [0.22, 0, -0.18], scale: [0.007, 0.36, 0.007], color: C.ureter, alpha: 0.88 });
+  add({ layer: "organs", organId: "kidneys", mesh: cylMesh, pos: [0.068, 0.24, -0.005], rot: [0.22, 0, 0.18], scale: [0.007, 0.40, 0.007], color: C.ureter, alpha: 0.88 });
+
+  add({ layer: "organs", organId: "bladder", mesh: sphereHi, pos: [0, 0.045, 0.072], scale: [0.074, 0.062, 0.062], color: C.bladder, alpha: 1.0 });
+
+  // Focus anchors for smooth camera fly-to (Kidneys rotate to Back view!)
+  const organFocus = {
+    brain:      { target: [0.0,   1.57, -0.01], dist: 1.15, yaw: 0.28, pitch: 0.16, anchor: [0, 1.72, 0] },
+    thyroid:    { target: [0.0,   1.24,  0.06], dist: 0.92, yaw: 0.12, pitch: 0.06, anchor: [0, 1.32, 0.07] },
+    heart:      { target: [0.04,  0.84,  0.06], dist: 1.10, yaw: 0.25, pitch: 0.06, anchor: [0.05, 0.96, 0.07] },
+    lungs:      { target: [0.0,   0.86,  0.03], dist: 1.52, yaw: 0.14, pitch: 0.08, anchor: [0, 1.08, 0.04] },
+    liver:      { target: [-0.08, 0.56,  0.06], dist: 1.22, yaw: -0.32, pitch: 0.08, anchor: [-0.09, 0.67, 0.06] },
+    stomach:    { target: [0.08,  0.54,  0.05], dist: 1.18, yaw: 0.34, pitch: 0.08, anchor: [0.10, 0.67, 0.06] },
+    pancreas:   { target: [0.02,  0.47,  0.01], dist: 1.18, yaw: 0.16, pitch: 0.06, anchor: [0.03, 0.55, 0.02] },
+    kidneys:    { target: [0.0,   0.44, -0.05], dist: 1.28, yaw: Math.PI - 0.16, pitch: 0.10, anchor: [0, 0.56, -0.05] },
+    intestines: { target: [0.0,   0.25,  0.05], dist: 1.44, yaw: 0.12, pitch: 0.06, anchor: [0, 0.42, 0.06] },
+    bladder:    { target: [0.0,   0.05,  0.07], dist: 1.18, yaw: 0.12, pitch: 0.12, anchor: [0, 0.13, 0.07] }
+  };
+
+  // --- Offscreen GPU Picking Framebuffer ---
+  let pickFBO = null, pickTex = null, pickRB = null, pickW = 0, pickH = 0;
+  function ensurePickFBO(w, h) {
+    if (contextLost || disposed) return false;
+    const pw = Math.max(1, Math.min(256, Math.floor(w * 0.4)));
+    const ph = Math.max(1, Math.min(256, Math.floor(h * 0.4)));
+    if (pickFBO && pickW === pw && pickH === ph) return true;
+    if (pickFBO) gl.deleteFramebuffer(pickFBO);
+    if (pickTex) gl.deleteTexture(pickTex);
+    if (pickRB) gl.deleteRenderbuffer(pickRB);
+    pickW = pw; pickH = ph;
+    pickTex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, pickTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, pw, ph, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+    pickRB = gl.createRenderbuffer();
+    gl.bindRenderbuffer(gl.RENDERBUFFER, pickRB);
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, pw, ph);
+
+    pickFBO = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, pickFBO);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, pickTex, 0);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, pickRB);
+    const complete = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    if (!complete) {
+      gl.deleteFramebuffer(pickFBO); pickFBO = null;
+      return false;
+    }
+    return true;
+  }
+
+  // --- Viewer State ---
+  let activeLayers = new Set(["skin", "skeletal", "circulatory", "respiratory", "digestive", "nervous", "organs"]);
+  let selectedOrgan = null;
+  let isolateMode = false;
+  let skinOpacityScale = 1.0;
+  let isDark = false;
+  let reducedMotion = false;
+  let autoRotate = false;
+
+  let yaw = 0.24, pitch = 0.06, dist = 4.95;
+  let targetYaw = 0.24, targetPitch = 0.06, targetDist = 4.95;
+  let lookX = 0, lookY = 0.06, lookZ = 0;
+  let targetLookX = 0, targetLookY = 0.06, targetLookZ = 0;
+
+  let sortedParts = parts.slice();
+  function updateSortedParts() {
+    sortedParts = parts.slice().sort((a, b) => {
+      const rank = p => p.layer === "ground" ? 0 : (p.layer === "skin" ? 2 : 1);
+      return rank(a) - rank(b);
+    });
+    needsSort = false;
+  }
+  updateSortedParts();
+
+  function isPartVisible(p) {
+    if (p.layer === "ground") return true;
+    if (isolateMode && selectedOrgan) {
+      return p.organId === selectedOrgan;
+    }
+    if (activeLayers.has(p.layer)) return true;
+    if (p.organId && activeLayers.has("organs")) return true;
+    return false;
+  }
+
+  // --- Accurate Pixel GPU Picking with Forgiving 5×5 Touch Neighborhood ---
+  function pickAtClientPos(clientX, clientY) {
+    if (contextLost || disposed) return null;
+    const rect = canvas.getBoundingClientRect();
+    const nx = (clientX - rect.left) / Math.max(1, rect.width);
+    const ny = (clientY - rect.top) / Math.max(1, rect.height);
+    if (nx < 0 || nx > 1 || ny < 0 || ny > 1) return null;
+
+    if (!ensurePickFBO(canvas.width, canvas.height)) return null;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, pickFBO);
+    gl.viewport(0, 0, pickW, pickH);
+    gl.clearColor(0, 0, 0, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.DEPTH_TEST);
+    gl.disable(gl.BLEND);
+    gl.depthMask(true);
+
+    gl.useProgram(pickProg);
+    gl.enableVertexAttribArray(pLoc.aPos);
+
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i];
+      if (!p.organId || !isPartVisible(p)) continue;
+      const pc = organPickColor[p.organId];
+      if (!pc) continue;
+      mat4ComposeInto(tmpModel, p.pos[0], p.pos[1], p.pos[2], p.rot[0], p.rot[1], p.rot[2], p.scale[0], p.scale[1], p.scale[2]);
+      mat4MulInto(tmpMVP, vpMat, tmpModel);
+      gl.uniformMatrix4fv(pLoc.uMVP, false, tmpMVP);
+      gl.uniform3f(pLoc.uPickColor, pc[0], pc[1], pc[2]);
+      gl.bindBuffer(gl.ARRAY_BUFFER, p.mesh.pb);
+      gl.vertexAttribPointer(pLoc.aPos, 3, gl.FLOAT, false, 0, 0);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, p.mesh.ib);
+      gl.drawElements(gl.TRIANGLES, p.mesh.count, gl.UNSIGNED_SHORT, 0);
+    }
+
+    const px = Math.min(pickW - 1, Math.max(0, Math.floor(nx * pickW)));
+    const py = Math.min(pickH - 1, Math.max(0, Math.floor((1.0 - ny) * pickH)));
+    const rad = 5;
+    const x0 = Math.max(0, px - rad), y0 = Math.max(0, py - rad);
+    const rw = Math.min(pickW - x0, rad * 2 + 1), rh = Math.min(pickH - y0, rad * 2 + 1);
+    const pixels = new Uint8Array(rw * rh * 4);
+    gl.readPixels(x0, y0, rw, rh, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+    let bestId = null;
+    let bestD2 = Infinity;
+    const cx = px - x0, cy = py - y0;
+    for (let dy = 0; dy < rh; dy++) {
+      for (let dx = 0; dx < rw; dx++) {
+        const idx = (dy * rw + dx) * 4;
+        const r = pixels[idx];
+        if (r < 12) continue;
+        // Snap to nearest multiple of 24
+        const snapped = Math.round(r / 24) * 24;
+        const oid = pickIndexToOrgan[snapped];
+        if (!oid) continue;
+        const d2 = (dx - cx)*(dx - cx) + (dy - cy)*(dy - cy);
+        if (d2 < bestD2) {
+          bestD2 = d2;
+          bestId = oid;
+        }
+      }
+    }
+    return bestId;
+  }
+
+  // --- Touch & Pointer Gestures (Orbit, Pinch Zoom, Double-Tap, Tap Picking) ---
+  const pointers = new Map();
+  let lastPinchDist = 0;
+  let downPos = null;
+  let moved = false;
+  let lastTapTime = 0;
+
+  canvas.addEventListener("pointerdown", function(e) {
+    try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    autoRotate = false;
+    if (pointers.size === 1) {
+      downPos = { x: e.clientX, y: e.clientY };
+      moved = false;
+    } else if (pointers.size === 2) {
+      const pts = Array.from(pointers.values());
+      lastPinchDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+      moved = true;
+    }
+  });
+
+  canvas.addEventListener("pointermove", function(e) {
+    if (!pointers.has(e.pointerId)) return;
+    const prev = pointers.get(e.pointerId);
+    const dx = e.clientX - prev.x;
+    const dy = e.clientY - prev.y;
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (pointers.size === 1) {
+      if (downPos && Math.hypot(e.clientX - downPos.x, e.clientY - downPos.y) > 7) {
+        moved = true;
+      }
+      targetYaw -= dx * 0.0085;
+      targetPitch = Math.max(-1.05, Math.min(1.05, targetPitch + dy * 0.0072));
+    } else if (pointers.size === 2) {
+      const pts = Array.from(pointers.values());
+      const pd = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+      if (lastPinchDist > 4) {
+        targetDist = Math.max(0.82, Math.min(5.8, targetDist * (lastPinchDist / pd)));
+      }
+      lastPinchDist = pd;
+    }
+  });
+
+  function onPointerEnd(e) {
+    if (!moved && pointers.size === 1 && downPos) {
+      const now = performance.now();
+      if (now - lastTapTime < 280) {
+        // Double-tap resets view cleanly
+        window.SwaDehAnatomy.setCameraView("reset");
+        lastTapTime = 0;
+      } else {
+        lastTapTime = now;
+        const picked = pickAtClientPos(e.clientX, e.clientY);
+        if (picked) {
+          selectedOrgan = picked;
+          const f = organFocus[picked];
+          if (f) {
+            targetLookX = f.target[0];
+            targetLookY = f.target[1];
+            targetLookZ = f.target[2];
+            targetDist = Math.min(targetDist, f.dist + 0.35);
+          }
+          if (window.AndroidBridge && typeof window.AndroidBridge.onOrganSelected === "function") {
+            window.AndroidBridge.onOrganSelected(picked);
+          }
+          if (window.parent && window.parent !== window) {
+            window.parent.postMessage({ type: "swadeh:organSelected", organId: picked }, "*");
+          }
+        }
+      }
+    }
+    pointers.delete(e.pointerId);
+    if (pointers.size < 2) lastPinchDist = 0;
+  }
+  canvas.addEventListener("pointerup", onPointerEnd);
+  canvas.addEventListener("pointercancel", onPointerEnd);
+
+  canvas.addEventListener("wheel", function(e) {
+    e.preventDefault();
+    targetDist = Math.max(0.82, Math.min(7.5, targetDist + e.deltaY * 0.0022));
+  }, { passive: false });
+
+  // --- Public Bridge API ---
+  window.SwaDehAnatomy = {
+    setLayers: function(layerArray) {
+      activeLayers = new Set(layerArray || []);
+      needsSort = true;
+    },
+    setSkinOpacity: function(val) {
+      skinOpacityScale = Math.max(0, Math.min(1.5, Number(val)));
+    },
+    setIsolate: function(flag) {
+      isolateMode = !!flag;
+    },
+    setAutoRotate: function(flag) {
+      autoRotate = !!flag && !reducedMotion;
+    },
+    setReducedMotion: function(flag) {
+      reducedMotion = !!flag;
+      if (reducedMotion) autoRotate = false;
+    },
+    selectOrgan: function(organId, focus) {
+      if (organId && !organFocus[organId]) return;
+      selectedOrgan = organId || null;
+      if (!selectedOrgan) { isolateMode = false; return; }
+      if (focus) {
+        const f = organFocus[organId];
+        targetLookX = f.target[0];
+        targetLookY = f.target[1];
+        targetLookZ = f.target[2];
+        targetDist = f.dist;
+        targetYaw = yaw + shortestAngleDiff(yaw, f.yaw);
+        targetPitch = f.pitch;
+      }
+    },
+    setCameraView: function(viewName) {
+      if (viewName === "front") { targetYaw = yaw + shortestAngleDiff(yaw, 0.0); targetPitch = 0.05; targetLookX = 0; targetLookY = 0.06; targetLookZ = 0; targetDist = Math.max(targetDist, 4.4); }
+      else if (viewName === "back") { targetYaw = yaw + shortestAngleDiff(yaw, Math.PI); targetPitch = 0.05; targetLookX = 0; targetLookY = 0.06; targetLookZ = 0; targetDist = Math.max(targetDist, 4.4); }
+      else if (viewName === "left") { targetYaw = yaw + shortestAngleDiff(yaw, Math.PI * 0.5); targetPitch = 0.05; targetLookX = 0; targetLookY = 0.06; targetLookZ = 0; targetDist = Math.max(targetDist, 4.4); }
+      else if (viewName === "right") { targetYaw = yaw + shortestAngleDiff(yaw, -Math.PI * 0.5); targetPitch = 0.05; targetLookX = 0; targetLookY = 0.06; targetLookZ = 0; targetDist = Math.max(targetDist, 4.4); }
+      else if (viewName === "reset") {
+        targetYaw = yaw + shortestAngleDiff(yaw, 0.24);
+        targetPitch = 0.06; targetDist = 4.95;
+        targetLookX = 0; targetLookY = 0.06; targetLookZ = 0;
+        isolateMode = false;
+      }
+    },
+    zoomBy: function(delta) {
+      targetDist = Math.max(0.82, Math.min(5.8, targetDist + delta));
+    },
+    setDarkMode: function(dark) {
+      isDark = !!dark;
+      document.body.classList.toggle("dark", isDark);
+    },
+    loadExternalGLTF: function(url) {
+      console.info("SwaDeh GLTF slot ready for:", url);
+      return false;
+    },
+    pause: function() {
+      userPaused = true;
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+    },
+    resume: function() {
+      userPaused = false;
+      if (!disposed && !contextLost && pageVisible && rafId === null) {
+        lastFrameMs = performance.now();
+        rafId = requestAnimationFrame(render);
+      }
+    },
+    dispose: function() {
+      disposed = true;
+      userPaused = true;
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      try {
+        if (pickFBO) gl.deleteFramebuffer(pickFBO);
+        if (pickTex) gl.deleteTexture(pickTex);
+        if (pickRB) gl.deleteRenderbuffer(pickRB);
+        for (let i = 0; i < parts.length; i++) {
+          const m = parts[i].mesh;
+          if (m && m.pb) gl.deleteBuffer(m.pb);
+          if (m && m.nb) gl.deleteBuffer(m.nb);
+          if (m && m.ib) gl.deleteBuffer(m.ib);
+        }
+        if (mainProg) gl.deleteProgram(mainProg);
+        if (pickProg) gl.deleteProgram(pickProg);
+        const loseExt = gl.getExtension("WEBGL_lose_context");
+        if (loseExt) loseExt.loseContext();
+      } catch (_) {}
+    }
+  };
+
+  // --- Adaptive Mobile DPR & Visibility Battery Saver ---
+  let dprCap = 1.35;
+  let slowFrames = 0;
+  let lastFrameMs = performance.now();
+  let pageVisible = !document.hidden;
+
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, dprCap);
+    const w = Math.max(1, Math.min(1280, Math.floor(canvas.clientWidth * dpr)));
+    const h = Math.max(1, Math.min(1280, Math.floor(canvas.clientHeight * dpr)));
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w; canvas.height = h;
+    }
+  }
+
+  document.addEventListener("visibilitychange", function() {
+    pageVisible = !document.hidden;
+    if (pageVisible && !userPaused && !disposed && !contextLost && rafId === null) {
+      lastFrameMs = performance.now();
+      rafId = requestAnimationFrame(render);
+    }
+  });
+
+  // --- Main Render Loop ---
+  const startTime = performance.now();
+  let firstFrame = true;
+
+  function render(now) {
+    if (!pageVisible || userPaused || disposed || contextLost) { rafId = null; return; }
+    const dt = now - lastFrameMs;
+    lastFrameMs = now;
+    if (dt > 34) {
+      slowFrames++;
+      if (slowFrames > 14 && dprCap > 1.2) dprCap = 1.15;
+    } else if (slowFrames > 0) {
+      slowFrames--;
+    }
+
+    resize();
+    if (needsSort) updateSortedParts();
+    const t = (now - startTime) * 0.001;
+
+    if (autoRotate && !reducedMotion && pointers.size === 0) {
+      targetYaw += dt * 0.00045;
+    }
+
+    // Smooth shortest-angle damped camera orbit
+    const damp = reducedMotion ? 1.0 : 0.14;
+    const lookDamp = reducedMotion ? 1.0 : 0.12;
+    yaw += (targetYaw - yaw) * damp;
+    pitch += (targetPitch - pitch) * damp;
+    dist += (targetDist - dist) * damp;
+    lookX += (targetLookX - lookX) * lookDamp;
+    lookY += (targetLookY - lookY) * lookDamp;
+    lookZ += (targetLookZ - lookZ) * lookDamp;
+
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    if (isDark) gl.clearColor(0.047, 0.075, 0.125, 1.0);
+    else gl.clearColor(0.925, 0.957, 0.988, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.DEPTH_TEST);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+    const aspect = canvas.width / Math.max(1, canvas.height);
+    mat4PerspectiveInto(projMat, 40 * Math.PI / 180, aspect, 0.1, 30.0);
+    const camX = lookX + Math.sin(yaw) * Math.cos(pitch) * dist;
+    const camY = lookY + Math.sin(pitch) * dist;
+    const camZ = lookZ + Math.cos(yaw) * Math.cos(pitch) * dist;
+    mat4LookAtInto(viewMat, camX, camY, camZ, lookX, lookY, lookZ);
+    mat4MulInto(vpMat, projMat, viewMat);
+
+    gl.useProgram(mainProg);
+    gl.enableVertexAttribArray(mLoc.aPos);
+    gl.enableVertexAttribArray(mLoc.aNorm);
+    gl.uniform3f(mLoc.uCamPos, camX, camY, camZ);
+    gl.uniform1f(mLoc.uDark, isDark ? 1.0 : 0.0);
+    gl.uniform1f(mLoc.uPulse, reducedMotion ? 0.65 : (0.5 + 0.5 * Math.sin(t * 4.4)));
+
+    // Physiological double-peak lub-dub heartbeat & calm respiration
+    const beatPhase = (t * 1.15) % 1.0;
+    const lub = Math.exp(-Math.pow((beatPhase - 0.16) * 20.0, 2));
+    const dub = Math.exp(-Math.pow((beatPhase - 0.30) * 24.0, 2)) * 0.55;
+    const beatScale = reducedMotion ? 1.0 : (1.0 + (lub + dub) * 0.048);
+    const breathScale = reducedMotion ? 1.0 : (1.0 + Math.sin(t * 1.35) * 0.028);
+
+    for (let i = 0; i < sortedParts.length; i++) {
+      const p = sortedParts[i];
+      if (!isPartVisible(p)) continue;
+
+      let sx = p.scale[0], sy = p.scale[1], sz = p.scale[2];
+      let py = p.pos[1];
+      if (p.anim === "beat") {
+        sx *= beatScale; sy *= beatScale; sz *= beatScale;
+      } else if (p.anim === "breathe") {
+        sx *= breathScale;
+        sz *= breathScale;
+        if (p.layer === "respiratory" && p.organId === null) py -= (breathScale - 1.0) * 0.35; // Diaphragm drops on inhale
+      }
+
+      mat4ComposeInto(tmpModel, p.pos[0], py, p.pos[2], p.rot[0], p.rot[1], p.rot[2], sx, sy, sz);
+      mat4MulInto(tmpMVP, vpMat, tmpModel);
+
+      const isSelected = selectedOrgan && p.organId === selectedOrgan;
+      const isDimmed = selectedOrgan && !isolateMode && p.organId && p.organId !== selectedOrgan;
+
+      let alpha = p.alpha;
+      if (p.layer === "skin") {
+        alpha = p.alpha * skinOpacityScale * (selectedOrgan ? 0.52 : 1.0);
+        if (alpha <= 0.01) continue;
+        gl.depthMask(false);
+      } else if (p.layer === "ground") {
+        gl.depthMask(false);
+      } else {
+        if (isDimmed) alpha = Math.min(alpha, 0.30);
+        gl.depthMask(true);
+      }
+
+      gl.uniformMatrix4fv(mLoc.uModel, false, tmpModel);
+      gl.uniformMatrix4fv(mLoc.uMVP, false, tmpMVP);
+      gl.uniform3f(mLoc.uColor, p.color[0], p.color[1], p.color[2]);
+      gl.uniform1f(mLoc.uAlpha, alpha);
+      gl.uniform1f(mLoc.uHighlight, isSelected ? 1.0 : 0.0);
+      gl.uniform1f(mLoc.uFresnel, p.fresnel);
+      gl.uniform1f(mLoc.uMatType, p.matType);
+
+      gl.bindBuffer(gl.ARRAY_BUFFER, p.mesh.pb);
+      gl.vertexAttribPointer(mLoc.aPos, 3, gl.FLOAT, false, 0, 0);
+      gl.bindBuffer(gl.ARRAY_BUFFER, p.mesh.nb);
+      gl.vertexAttribPointer(mLoc.aNorm, 3, gl.FLOAT, false, 0, 0);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, p.mesh.ib);
+      gl.drawElements(gl.TRIANGLES, p.mesh.count, gl.UNSIGNED_SHORT, 0);
+    }
+    gl.depthMask(true);
+
+    // Update 3D-projected floating organ callout pill
+    if (selectedOrgan && organFocus[selectedOrgan]) {
+      const a = organFocus[selectedOrgan].anchor;
+      const sc = projectToScreen(vpMat, a[0], a[1], a[2], canvas.clientWidth, canvas.clientHeight);
+      if (sc && sc.x > 16 && sc.x < canvas.clientWidth - 16 && sc.y > 24 && sc.y < canvas.clientHeight - 24) {
+        calloutEl.style.display = "flex";
+        calloutEl.style.transform = `translate(${sc.x.toFixed(1)}px, ${sc.y.toFixed(1)}px) translate(-50%, -140%)`;
+        calloutTextEl.textContent = organLabels[selectedOrgan] || selectedOrgan;
+      } else {
+        calloutEl.style.display = "none";
+      }
+    } else {
+      calloutEl.style.display = "none";
+    }
+
+    if (firstFrame) {
+      firstFrame = false;
+      loadingEl.style.opacity = "0";
+      setTimeout(() => { loadingEl.style.display = "none"; }, 260);
+    }
+
+    rafId = requestAnimationFrame(render);
+  }
+
+  rafId = requestAnimationFrame(render);
+})();
+</script>
+</body>
+</html>
